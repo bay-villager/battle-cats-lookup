@@ -1,4 +1,4 @@
-cats.json 的資料整理自 battlecatsinfo
+cats.json 和 enemies.json 的資料整理自 battlecatsinfo
 https://github.com/battlecatsinfo/battlecatsinfo.github.io
 
 MIT License

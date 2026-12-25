@@ -1,9 +1,11 @@
 import unittest
 
 from cat_data import CatDatabase
-from cat_images import image_path
+from cat_images import enemy_image_path, image_path
+from enemy_data import EnemyDatabase
 
 db = CatDatabase()
+enemies = EnemyDatabase()
 
 
 class TestCatData(unittest.TestCase):
@@ -59,6 +61,40 @@ class TestCatData(unittest.TestCase):
         paths = [image_path(656, form_id, eggs) for form_id in range(3)]
         self.assertEqual(paths, ["s/0/0.png", "s/1/1.png", "u/656/2.png"])
         self.assertEqual(image_path(0, 2, []), "u/0/2.png")
+
+
+class TestEnemyData(unittest.TestCase):
+    def test_doge(self):
+        stats = enemies.stats(0, 100)
+        self.assertEqual((stats["name"], stats["hp"], stats["attack"]), ("狗仔", 90, 8))
+        self.assertEqual((stats["money"], stats["traits"]), (59, ["無屬性敵人"]))
+
+    def test_percent(self):
+        self.assertEqual(enemies.stats(0, 250)["hp"], 225)
+        self.assertEqual(enemies.stats(0, 0)["percent"], 1)
+        self.assertIn("惡魔盾 9000（擊退時恢復 50%）", enemies.stats(552, 200)["abilities"])
+        self.assertIn("護盾 6000", enemies.stats(362, 200)["abilities"])
+
+    def test_enemy_abilities(self):
+        self.assertIn("100% 往前傳送 150 距離，持續 3.33 秒", enemies.stats(443, 100)["abilities"])
+        self.assertIn("擊倒 4 秒後以 100% 體力復活（無限次）", enemies.stats(294, 100)["abilities"])
+        self.assertEqual(enemies.stats(360, 100)["traits"], ["異星戰士（有星星）"])
+
+    def test_enemy_search(self):
+        self.assertEqual(enemies.search("狗仔")[0], (0,))
+        self.assertEqual(enemies.search("わんこ")[0], (0,))
+        self.assertEqual(len(enemies.search("")), len(enemies.enemies))
+
+    def test_every_enemy(self):
+        for enemy_id, enemy in enumerate(enemies.enemies):
+            stats = enemies.stats(enemy_id, 100)
+            self.assertTrue(stats["name"])
+            self.assertGreater(stats["hp"], 0)
+            self.assertEqual(len(stats["abilities"]), len(enemy["abilities"]))
+            self.assertNotIn("{", "".join(stats["abilities"]))
+
+    def test_enemy_image_path(self):
+        self.assertEqual(enemy_image_path(5), "e/5/0.png")
 
 
 if __name__ == "__main__":

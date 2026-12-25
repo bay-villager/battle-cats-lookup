@@ -7,6 +7,7 @@ from pathlib import Path
 BASE_URL = "https://raw.githubusercontent.com/battlecatsinfo/battlecatsinfo.github.io/HEAD/data/"
 
 OUTPUT = Path(__file__).with_name("cats.json")
+ENEMY_OUTPUT = Path(__file__).with_name("enemies.json")
 
 
 def download(name):
@@ -75,10 +76,39 @@ def convert_form(row):
     }
 
 
+def convert_enemy(row):
+    name = row["name_tw"] or row["name_jp"] or row["name_fandom"].replace("_", " ")
+    return {
+        "name": name or "未命名敵人",
+        "jp": row["name_jp"],
+        "desc": row["description"].replace("|", ""),
+        "hp": int(row["health_point"]),
+        "kb": int(row["knockbacks"]),
+        "speed": int(row["speed"]),
+        "range": int(row["range"]),
+        "atk": [int(row[f"attack_power_{i}"]) for i in (1, 2, 3)],
+        "windup": int(row["preswing_1"]),
+        "freq": int(row["attack_frequency"]),
+        "type": int(row["attack_type"]),
+        "trait": int(row["trait"]),
+        "ld_start": split_numbers(row["long_distance_1"]),
+        "ld_length": split_numbers(row["long_distance_2"]),
+        "immunity": int(row["immunity"]),
+        "abilities": parse_abilities(row["ability"]),
+        "money": int(row["earn"]),
+        "star": int(row["star"] or 0),
+    }
+
+
+def save(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+
 def main():
     print("下載資料中……")
     cat_rows = read_tsv("cat.tsv")
     form_rows = read_tsv("catstat.tsv")
+    enemy_rows = read_tsv("enemy.tsv")
     scheme = json.loads(download("units_scheme.json"))
     version = json.loads(download("config.json"))
 
@@ -106,8 +136,16 @@ def main():
         "level_curves": scheme["levelcurves"],
         "cats": cats,
     }
-    OUTPUT.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    print(f"完成！共 {len(cats)} 隻貓、{len(form_rows)} 個型態，台版 {version['taiwan']}")
+    enemy_data = {
+        "version": version["taiwan"],
+        "traits": scheme["traits"]["names"],
+        "star_alien": scheme["traits"]["stared_alien"],
+        "immunes": scheme["immunes"],
+        "enemies": [convert_enemy(row) for row in enemy_rows],
+    }
+    save(OUTPUT, data)
+    save(ENEMY_OUTPUT, enemy_data)
+    print(f"完成！共 {len(cats)} 隻貓、{len(form_rows)} 個型態、{len(enemy_rows)} 個敵人，台版 {version['taiwan']}")
 
 
 if __name__ == "__main__":

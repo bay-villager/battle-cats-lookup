@@ -118,6 +118,51 @@ def round_half_up(number):
     return int(number + 0.5)
 
 
+def pick_names(bits, names):
+    return [name for i, name in enumerate(names) if bits >> i & 1]
+
+
+def search_names(names, text, limit):
+    key = normalize(text)
+    if not key:
+        return []
+
+    found = {}
+    for name, place in names:
+        if key == name:
+            score = 0
+        elif name.startswith(key):
+            score = 1
+        elif key in name:
+            score = 2
+        else:
+            continue
+        rank = (score, len(name), *place)
+        found[place] = min(rank, found.get(place, rank))
+
+    if not found:
+        close = difflib.get_close_matches(key, {n[0] for n in names}, n=5, cutoff=0.5)
+        for name, place in names:
+            if name in close:
+                found.setdefault(place, (close.index(name), 0, *place))
+
+    return sorted(found, key=found.get)[:limit]
+
+
+def attack_type(form):
+    parts = ["範圍攻擊" if form["type"] & AREA else "單體攻擊"]
+    if form["type"] & (LONG_DISTANCE | OMNI):
+        parts.append("全方位攻擊" if form["type"] & OMNI else "遠距攻擊")
+        zones = []
+        for start, length in zip(form["ld_start"], form["ld_length"]):
+            low, high = sorted((start, start + length))
+            zone = f"{low}~{high}"
+            if zone not in zones:
+                zones.append(zone)
+        parts[-1] += " " + "、".join(zones)
+    return "・".join(parts)
+
+
 class CatDatabase:
     def __init__(self, path=None):
         path = path or Path(__file__).with_name("cats.json")
@@ -130,34 +175,10 @@ class CatDatabase:
             for form_id, form in enumerate(cat["forms"]):
                 for name in {form["name"], form["jp"]}:
                     if name:
-                        self.names.append((normalize(name), cat_id, form_id))
+                        self.names.append((normalize(name), (cat_id, form_id)))
 
     def search(self, text, limit=50):
-        key = normalize(text)
-        if not key:
-            return []
-
-        found = {}
-        for name, cat_id, form_id in self.names:
-            if key == name:
-                score = 0
-            elif name.startswith(key):
-                score = 1
-            elif key in name:
-                score = 2
-            else:
-                continue
-            rank = (score, len(name), cat_id, form_id)
-            place = (cat_id, form_id)
-            found[place] = min(rank, found.get(place, rank))
-
-        if not found:
-            close = difflib.get_close_matches(key, {n[0] for n in self.names}, n=5, cutoff=0.5)
-            for name, cat_id, form_id in self.names:
-                if name in close:
-                    found.setdefault((cat_id, form_id), (close.index(name), 0, cat_id, form_id))
-
-        return sorted(found, key=found.get)[:limit]
+        return search_names(self.names, text, limit)
 
     def level_multiplier(self, cat_id, level):
         multiplier = 0.8
@@ -168,10 +189,6 @@ class CatDatabase:
             multiplier += min(level - start, 10) * (percent / 100)
             start += 10
         return multiplier
-
-    @staticmethod
-    def pick_names(bits, names):
-        return [name for i, name in enumerate(names) if bits >> i & 1]
 
     def stats(self, cat_id, form_id, level):
         cat = self.cats[cat_id]
@@ -204,26 +221,12 @@ class CatDatabase:
             "cost": form["price"] * 3 // 2,
             "freq": seconds(form["freq"]),
             "cd": seconds(max(MIN_CD, form["cd"] - CD_REDUCTION)),
-            "attack_type": self.attack_type(form),
-            "traits": self.pick_names(form["trait"], self.data["traits"]),
+            "attack_type": attack_type(form),
+            "traits": pick_names(form["trait"], self.data["traits"]),
             "abilities": self.abilities(form),
-            "immunes": self.pick_names(form["immunity"], self.data["immunes"]),
+            "immunes": pick_names(form["immunity"], self.data["immunes"]),
             "talents": self.talents(cat_id, form_id),
         }
-
-    @staticmethod
-    def attack_type(form):
-        parts = ["範圍攻擊" if form["type"] & AREA else "單體攻擊"]
-        if form["type"] & (LONG_DISTANCE | OMNI):
-            parts.append("全方位攻擊" if form["type"] & OMNI else "遠距攻擊")
-            zones = []
-            for start, length in zip(form["ld_start"], form["ld_length"]):
-                low, high = sorted((start, start + length))
-                zone = f"{low}~{high}"
-                if zone not in zones:
-                    zones.append(zone)
-            parts[-1] += " " + "、".join(zones)
-        return "・".join(parts)
 
     def abilities(self, form):
         boosted = is_boosted(form["trait"])
@@ -244,7 +247,7 @@ class CatDatabase:
 
         form = cat["forms"][max(form_id, TALENT_FORM)]
         boosted = is_boosted(form["trait"] | talents["trait"])
-        result["traits"] = self.pick_names(talents["trait"], self.data["traits"])
+        result["traits"] = pick_names(talents["trait"], self.data["traits"])
         for talent in talents["items"]:
             text = self.talent_text(talent, form, boosted)
             if talent["max_level"] > 1:

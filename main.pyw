@@ -4,10 +4,11 @@ import sys
 import threading
 import tkinter as tk
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageOps, ImageTk
 
 from cat_data import CatDatabase
-from cat_images import download, image_path, read_saved
+from cat_images import download, enemy_image_path, image_path, read_saved
+from enemy_data import EnemyDatabase
 from tray import create_tray, draw_cat
 
 TITLE = "貓咪大戰爭 數值小工具"
@@ -21,13 +22,11 @@ BORDER = "#e8d9bd"
 
 FONT = "Microsoft JhengHei UI"
 
-DEFAULT_LEVEL = 30
-
 IMAGE_SIZE = (104, 79)
 
 DOWNLOAD_DELAY = 200
 
-TALENT_WIDTH = 380
+SIDE_WIDTH = 380
 
 LEFT_WIDTH = 375
 
@@ -39,11 +38,49 @@ STAT_ROWS = [
     ("成本", "cost"), ("攻擊頻率", "freq"), ("再生產", "cd"),
 ]
 
+ENEMY_ROWS = [
+    ("體力", "hp"), ("攻擊力", "attack"), ("DPS", "dps"),
+    ("射程", "range"), ("速度", "speed"), ("擊退", "kb"),
+    ("掉落金錢", "money"), ("攻擊頻率", "freq"), ("攻擊前搖", "windup"),
+]
+
+MODES = {
+    "cat": {
+        "tab": "貓咪圖鑑",
+        "name": "貓咪名稱",
+        "level": "等級",
+        "default": "30",
+        "spin": {"from_": 1, "to": 130, "increment": 1},
+        "rows": STAT_ROWS,
+        "sections": ("本能", "超本能"),
+        "hint": "輸入貓咪名稱，數值就會自動出現",
+        "missing": "找不到這隻貓，檢查一下有沒有打錯字",
+        "note": "「3→30」代表 1 級是 3，最高級是 30。\n本能要第 3 型態以上才能用。",
+        "footer": "寶物、研究力全滿，不含本能｜成本為第二章",
+    },
+    "enemy": {
+        "tab": "敵人圖鑑",
+        "name": "敵人名稱",
+        "level": "倍率 %",
+        "default": "100",
+        "spin": {"from_": 100, "to": 99999, "increment": 100},
+        "rows": ENEMY_ROWS,
+        "sections": ("能力", "介紹"),
+        "hint": "輸入敵人名稱，或直接點上面的清單",
+        "missing": "找不到這個敵人，檢查一下有沒有打錯字",
+        "note": "關卡裡的敵人會變強，把關卡的倍率填到「倍率 %」就能看到變強後的數值。",
+        "footer": "寶物、研究力全滿",
+    },
+}
+
 
 class App:
     def __init__(self, root):
         self.root = root
-        self.db = CatDatabase()
+        self.cat_db = CatDatabase()
+        self.enemy_db = EnemyDatabase()
+        self.mode = "cat"
+        self.levels = {mode: info["default"] for mode, info in MODES.items()}
         self.results = []
         self.current = None
 
@@ -67,11 +104,12 @@ class App:
         self.right = tk.Frame(root, bg=BG)
         self.right.grid(row=0, column=1, sticky="ns", padx=(12, 0))
 
+        self.build_tabs()
         self.build_search()
         self.build_card()
-        self.build_talents()
+        self.build_side()
         self.build_tray()
-        self.show_message("輸入貓咪名稱，數值就會自動出現")
+        self.set_mode("cat")
         self.entry.focus_set()
 
     def label(self, parent, size=10, color=TEXT, bold=False, **options):
@@ -80,12 +118,49 @@ class App:
             font=(FONT, size, "bold" if bold else "normal"), **options,
         )
 
+    def build_tabs(self):
+        bar = tk.Frame(self.left, bg=BG)
+        bar.pack(fill="x", pady=(0, 8))
+        self.tabs = {}
+        for mode, info in MODES.items():
+            button = tk.Button(
+                bar, text=info["tab"], font=(FONT, 11, "bold"), relief="flat",
+                command=lambda mode=mode: self.set_mode(mode),
+            )
+            button.pack(side="left", fill="x", expand=True)
+            self.tabs[mode] = button
+
+    def set_mode(self, mode):
+        self.levels[self.mode] = self.level.get()
+        self.current = None
+        self.mode = mode
+        info = MODES[mode]
+
+        for name, button in self.tabs.items():
+            active = name == mode
+            button.config(bg=ACCENT if active else CARD, fg="white" if active else TEXT)
+        self.name_label.config(text=info["name"])
+        self.level_label.config(text=info["level"])
+        self.level_box.config(**info["spin"])
+        self.level.set(self.levels[mode])
+        for (name_label, _), (name, _) in zip(self.cells, info["rows"]):
+            name_label.config(text=name)
+        for (title, _), name in zip(self.sections, info["sections"]):
+            title.config(text=name)
+        self.note.config(text=info["note"])
+        self.footer.config(text=f"台版 {self.cat_db.version}｜{info['footer']}")
+
+        self.query.set("")
+        self.entry.focus_set()
+
     def build_search(self):
         top = tk.Frame(self.left, bg=BG)
         top.pack(fill="x")
 
-        self.label(top, text="貓咪名稱", color=MUTED).grid(row=0, column=0, sticky="w")
-        self.label(top, text="等級", color=MUTED).grid(row=0, column=1, sticky="w", padx=(10, 0))
+        self.name_label = self.label(top, color=MUTED)
+        self.name_label.grid(row=0, column=0, sticky="w")
+        self.level_label = self.label(top, color=MUTED)
+        self.level_label.grid(row=0, column=1, sticky="w", padx=(10, 0))
 
         self.query = tk.StringVar()
         self.query.trace_add("write", lambda *_: self.on_search())
@@ -95,12 +170,13 @@ class App:
         )
         self.entry.grid(row=1, column=0, sticky="we", ipady=3)
 
-        self.level = tk.StringVar(value=str(DEFAULT_LEVEL))
+        self.level = tk.StringVar(value=self.levels["cat"])
         self.level.trace_add("write", lambda *_: self.show_stats())
-        tk.Spinbox(
-            top, textvariable=self.level, from_=1, to=130, width=4,
+        self.level_box = tk.Spinbox(
+            top, textvariable=self.level, width=5,
             font=(FONT, 14), fg=TEXT, relief="solid", bd=1,
-        ).grid(row=1, column=1, padx=(10, 0), ipady=3)
+        )
+        self.level_box.grid(row=1, column=1, padx=(10, 0), ipady=3)
         top.columnconfigure(0, weight=1)
 
         box = tk.Frame(self.left, bg=BG)
@@ -151,45 +227,44 @@ class App:
 
         grid = tk.Frame(card, bg=CARD)
         grid.pack(fill="x", pady=8)
-        self.values = {}
-        for i, (name, key) in enumerate(STAT_ROWS):
+        self.cells = []
+        for i in range(len(STAT_ROWS)):
             cell = tk.Frame(grid, bg=CARD)
             cell.grid(row=i // 3, column=i % 3, sticky="w", pady=3)
-            self.label(cell, size=9, color=MUTED, text=name).pack(anchor="w")
-            self.values[key] = self.label(cell, size=14, color=ACCENT, bold=True, text="—")
-            self.values[key].pack(anchor="w")
+            name_label = self.label(cell, size=9, color=MUTED)
+            name_label.pack(anchor="w")
+            value_label = self.label(cell, size=14, color=ACCENT, bold=True, text="—")
+            value_label.pack(anchor="w")
+            self.cells.append((name_label, value_label))
             grid.columnconfigure(i % 3, weight=1, uniform="stat")
 
         self.detail = self.label(card, anchor="nw", justify="left", wraplength=370)
         self.detail.pack(fill="x")
         self.detail.bind("<Configure>", lambda event: self.detail.config(wraplength=event.width))
 
-        self.label(
-            self.left, size=8, color=MUTED, anchor="w",
-            text=f"台版 {self.db.version}｜寶物、研究力全滿，不含本能｜成本為第二章",
-        ).pack(fill="x", pady=(8, 0))
+        self.footer = self.label(self.left, size=8, color=MUTED, anchor="w")
+        self.footer.pack(fill="x", pady=(8, 0))
 
-    def build_talents(self):
+    def build_side(self):
         card = tk.Frame(
             self.right, bg=CARD, padx=14, pady=10,
             highlightthickness=1, highlightbackground=BORDER,
         )
         card.pack(fill="both", expand=True)
 
-        width = round(TALENT_WIDTH * self.scale)
+        width = round(SIDE_WIDTH * self.scale)
         tk.Frame(card, bg=CARD, width=width, height=1).pack()
 
-        self.talent_labels = {}
-        for key, name in (("normal", "本能"), ("super", "超本能")):
-            self.label(card, size=12, color=ACCENT, bold=True, text=name, anchor="w").pack(fill="x")
+        self.sections = []
+        for _ in range(2):
+            title = self.label(card, size=12, color=ACCENT, bold=True, anchor="w")
+            title.pack(fill="x")
             label = self.label(card, anchor="nw", justify="left", wraplength=width)
             label.pack(fill="x", pady=(2, 12))
-            self.talent_labels[key] = label
+            self.sections.append((title, label))
 
-        self.label(
-            card, size=8, color=MUTED, anchor="w", justify="left", wraplength=width,
-            text="「3→30」代表 1 級是 3，最高級是 30。\n本能要第 3 型態以上才能用。",
-        ).pack(side="bottom", fill="x")
+        self.note = self.label(card, size=8, color=MUTED, anchor="w", justify="left", wraplength=width)
+        self.note.pack(side="bottom", fill="x")
 
     def build_tray(self):
         self.tray = create_tray(
@@ -219,10 +294,8 @@ class App:
         self.subtitle.config(text="")
         self.detail.config(text="")
         self.picture.config(image=self.blank, text="")
-        for label in self.talent_labels.values():
+        for _, label in self.sections + self.cells:
             label.config(text="—")
-        for value in self.values.values():
-            value.config(text="—")
         self.clear_forms()
 
     def clear_forms(self):
@@ -230,31 +303,43 @@ class App:
             button.destroy()
 
     def on_search(self):
-        self.results = self.db.search(self.query.get())
+        db = self.cat_db if self.mode == "cat" else self.enemy_db
+        self.results = db.search(self.query.get())
         self.listbox.delete(0, "end")
-        for cat_id, form_id in self.results:
-            cat = self.db.cats[cat_id]
-            rarity = self.db.data["rarities"][cat["rarity"]]
-            name = cat["forms"][form_id]["name"]
-            self.listbox.insert("end", f" {name}　（{rarity}・第 {form_id + 1} 型態）")
+        self.listbox.insert("end", *(self.result_text(*place) for place in self.results))
 
-        if self.results:
+        if not self.query.get().strip():
+            self.show_message(MODES[self.mode]["hint"])
+        elif self.results:
             self.choose(0)
-        elif self.query.get().strip():
-            self.show_message("找不到這隻貓，檢查一下有沒有打錯字")
         else:
-            self.show_message("輸入貓咪名稱，數值就會自動出現")
+            self.show_message(MODES[self.mode]["missing"])
+
+    def result_text(self, number, form_id=None):
+        if self.mode == "enemy":
+            enemy = self.enemy_db.enemies[number]
+            traits = "、".join(self.enemy_db.traits(enemy))
+            return f" {enemy['name']}　（{traits or '沒有屬性'}）"
+        cat = self.cat_db.cats[number]
+        rarity = self.cat_db.data["rarities"][cat["rarity"]]
+        return f" {cat['forms'][form_id]['name']}　（{rarity}・第 {form_id + 1} 型態）"
+
+    def show(self, place):
+        if self.mode == "cat":
+            self.show_cat(*place)
+        else:
+            self.show_enemy(*place)
 
     def choose(self, index):
         self.listbox.selection_clear(0, "end")
         self.listbox.selection_set(index)
         self.listbox.see(index)
-        self.show_cat(*self.results[index])
+        self.show(self.results[index])
 
     def on_select(self):
         selected = self.listbox.curselection()
         if selected:
-            self.show_cat(*self.results[selected[0]])
+            self.show(self.results[selected[0]])
 
     def move(self, step):
         if self.results:
@@ -266,7 +351,7 @@ class App:
     def show_cat(self, cat_id, form_id):
         self.current = (cat_id, form_id)
         self.clear_forms()
-        for i in range(len(self.db.cats[cat_id]["forms"])):
+        for i in range(len(self.cat_db.cats[cat_id]["forms"])):
             active = i == form_id
             tk.Button(
                 self.forms, text=f"第 {i + 1} 型態", font=(FONT, 9), relief="flat",
@@ -276,9 +361,20 @@ class App:
         self.show_image()
         self.show_stats()
 
-    def image_paths(self, cat_id):
-        cat = self.db.cats[cat_id]
-        return [image_path(cat_id, i, cat["eggs"]) for i in range(len(cat["forms"]))]
+    def show_enemy(self, enemy_id):
+        self.current = (enemy_id,)
+        self.clear_forms()
+        self.show_image()
+        self.show_stats()
+
+    def image_paths(self):
+        if self.mode == "enemy":
+            return [enemy_image_path(*self.current)]
+        cat_id, form_id = self.current
+        cat = self.cat_db.cats[cat_id]
+        paths = [image_path(cat_id, i, cat["eggs"]) for i in range(len(cat["forms"]))]
+        paths.insert(0, paths.pop(form_id))
+        return paths
 
     def get_photo(self, path):
         if path not in self.photos:
@@ -290,22 +386,20 @@ class App:
 
     def add_photo(self, path, image):
         size = (self.blank.width(), self.blank.height())
-        self.photos[path] = ImageTk.PhotoImage(image.resize(size, Image.Resampling.LANCZOS))
+        self.photos[path] = ImageTk.PhotoImage(ImageOps.pad(image, size, Image.Resampling.LANCZOS))
 
     def show_image(self):
         if self.download_timer:
             self.root.after_cancel(self.download_timer)
             self.download_timer = None
 
-        cat_id, form_id = self.current
-        paths = self.image_paths(cat_id)
-        photo = self.get_photo(paths[form_id])
+        paths = self.image_paths()
+        photo = self.get_photo(paths[0])
         if photo:
             self.picture.config(image=photo, text="")
         else:
             self.picture.config(image=self.blank, text="圖片下載中…")
 
-        paths.insert(0, paths.pop(form_id))
         missing = [path for path in paths if self.get_photo(path) is None]
         if missing:
             self.download_timer = self.root.after(DOWNLOAD_DELAY, self.start_download, missing)
@@ -333,8 +427,7 @@ class App:
                 self.add_photo(path, image)
             if self.current is None:
                 continue
-            cat_id, form_id = self.current
-            if self.image_paths(cat_id)[form_id] == path:
+            if self.image_paths()[0] == path:
                 if image:
                     self.picture.config(image=self.photos[path], text="")
                 else:
@@ -348,12 +441,16 @@ class App:
         if not self.level.get().isdecimal():
             return
 
-        stats = self.db.stats(*self.current, int(self.level.get()))
+        level = int(self.level.get())
+        if self.mode == "cat":
+            stats = self.cat_db.stats(*self.current, level)
+            subtitle = f"{stats['rarity']}・No.{stats['id'] + 1}・Lv {stats['level']}（上限 {stats['max_level']}）"
+        else:
+            stats = self.enemy_db.stats(*self.current, level)
+            subtitle = f"No.{stats['id'] + 1}・倍率 {stats['percent']:,}%"
         self.title.config(text=stats["name"], font=(FONT, 16, "bold"))
-        self.subtitle.config(
-            text=f"{stats['rarity']}・No.{stats['id'] + 1}・Lv {stats['level']}（上限 {stats['max_level']}）"
-        )
-        for key, label in self.values.items():
+        self.subtitle.config(text=subtitle)
+        for (_, label), (_, key) in zip(self.cells, MODES[self.mode]["rows"]):
             value = stats[key]
             label.config(text=f"{value:,}" if isinstance(value, int) else value)
 
@@ -362,18 +459,23 @@ class App:
             lines.append("連續攻擊：" + " + ".join(f"{hit:,}" for hit in stats["hits"]))
         lines.append("屬性：" + ("、".join(stats["traits"]) or "沒有"))
         lines.append("無效：" + ("、".join(stats["immunes"]) or "沒有"))
-        if stats["abilities"]:
-            lines += ["能力：" + ability for ability in stats["abilities"]]
+        if self.mode == "cat":
+            lines += ["能力：" + ability for ability in stats["abilities"] or ["沒有"]]
+            side = self.talent_texts(stats["talents"])
         else:
-            lines.append("能力：沒有")
+            side = (self.bullets(stats["abilities"]) or "沒有特殊能力", stats["desc"] or "沒有介紹")
         self.detail.config(text=self.bullets(lines))
+        for (_, label), text in zip(self.sections, side):
+            label.config(text=text)
 
-        talents = stats["talents"]
+    def talent_texts(self, talents):
         normal = list(talents["normal"])
         if talents["traits"]:
             normal.insert(0, "附加屬性：" + "、".join(talents["traits"]))
-        self.talent_labels["normal"].config(text=self.bullets(normal) or "沒有本能")
-        self.talent_labels["super"].config(text=self.bullets(talents["super"]) or "沒有超本能")
+        return (
+            self.bullets(normal) or "沒有本能",
+            self.bullets(talents["super"]) or "沒有超本能",
+        )
 
     @staticmethod
     def bullets(lines):
