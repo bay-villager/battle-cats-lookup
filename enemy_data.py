@@ -45,14 +45,16 @@ class EnemyDatabase:
             names[names.index(self.data["traits"][ALIEN])] = self.data["star_alien"]
         return names
 
-    def stats(self, enemy_id, percent):
+    def stats(self, enemy_id, percent, attack_percent=None):
         enemy = self.enemies[enemy_id]
         percent = max(1, percent)
+        if attack_percent is None:
+            attack_percent = percent
 
-        def grow(base):
-            return round_half_up(base * percent / 100)
+        def grow(base, times=percent):
+            return round_half_up(base * times / 100)
 
-        hits = [grow(atk) for i, atk in enumerate(enemy["atk"]) if i == 0 or atk]
+        hits = [grow(atk, attack_percent) for i, atk in enumerate(enemy["atk"]) if i == 0 or atk]
         attack = sum(hits)
         return {
             "id": enemy_id,
@@ -60,6 +62,7 @@ class EnemyDatabase:
             "jp": enemy["jp"],
             "desc": enemy["desc"],
             "percent": percent,
+            "attack_percent": attack_percent,
             "hp": grow(enemy["hp"]),
             "attack": attack,
             "hits": hits,

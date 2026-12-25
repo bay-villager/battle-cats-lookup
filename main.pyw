@@ -3,12 +3,14 @@ import queue
 import sys
 import threading
 import tkinter as tk
+from tkinter import ttk
 
 from PIL import Image, ImageOps, ImageTk
 
 from cat_data import CatDatabase
 from cat_images import download, enemy_image_path, image_path, read_saved
 from enemy_data import EnemyDatabase
+from stage_data import StageDatabase
 from tray import create_tray, draw_cat
 
 TITLE = "貓咪大戰爭 數值小工具"
@@ -44,6 +46,21 @@ ENEMY_ROWS = [
     ("掉落金錢", "money"), ("攻擊頻率", "freq"), ("攻擊前搖", "windup"),
 ]
 
+STAGE_ROWS = [
+    ("敵城體力", "hp"), ("統率力", "energy"), ("經驗值", "xp"),
+    ("戰線長度", "len"), ("敵人上限", "max"), ("難易度", "diff"),
+    ("敵人種類", "kinds"), ("星級倍率", "crown"), ("接關", "continue"),
+]
+
+LINE_COLUMNS = [
+    ("倍率", "percent", 140), ("數量", "count", 45), ("城堡體力", "castle", 123),
+    ("出現時間", "start", 122), ("再出現", "wait", 123),
+]
+
+LINE_NAME_WIDTH = 215
+THUMB_SIZE = (36, 28)
+LINE_HEIGHT = 32
+
 MODES = {
     "cat": {
         "tab": "貓咪圖鑑",
@@ -71,6 +88,22 @@ MODES = {
         "note": "關卡裡的敵人會變強，把關卡的倍率填到「倍率 %」就能看到變強後的數值。",
         "footer": "寶物、研究力全滿",
     },
+    "stage": {
+        "tab": "關卡圖鑑",
+        "name": "關卡名稱或地圖名稱",
+        "level": "",
+        "default": "1",
+        "spin": {"from_": 1, "to": 4, "increment": 1},
+        "rows": STAGE_ROWS,
+        "sections": ("", ""),
+        "hint": "點上面的地圖，或輸入關卡、地圖名稱",
+        "missing": "找不到這個關卡，檢查一下有沒有打錯字",
+        "note": "點兩下敵人，可以看他在這一關的數值。\n"
+                "倍率寫成「300%／200%」時，前面是體力，後面是攻擊力。\n"
+                "「城堡體力 99%」代表敵城剩下 99% 以下才會出現；「傷害」是對敵城造成的傷害。\n"
+                "「達標」是城堡體力或傷害到了的時候；「貓倒 30 隻」是貓咪要倒下 30 隻才會出現。",
+        "footer": "經驗值是寶物全滿的數字",
+    },
 }
 
 
@@ -79,13 +112,18 @@ class App:
         self.root = root
         self.cat_db = CatDatabase()
         self.enemy_db = EnemyDatabase()
+        self.stage_db = StageDatabase(self.enemy_db.enemies)
+        self.dbs = {"cat": self.cat_db, "enemy": self.enemy_db, "stage": self.stage_db}
         self.mode = "cat"
         self.levels = {mode: info["default"] for mode, info in MODES.items()}
         self.results = []
         self.current = None
+        self.back = None
+        self.attack_percent = None
 
         self.scale = root.winfo_fpixels("1i") / 96
         self.photos = {}
+        self.thumbs = {}
         self.downloading = set()
         self.downloaded = queue.Queue()
         self.download_timer = None
@@ -108,6 +146,7 @@ class App:
         self.build_search()
         self.build_card()
         self.build_side()
+        self.build_lines()
         self.build_tray()
         self.set_mode("cat")
         self.entry.focus_set()
@@ -133,6 +172,7 @@ class App:
     def set_mode(self, mode):
         self.levels[self.mode] = self.level.get()
         self.current = None
+        self.back = None
         self.mode = mode
         info = MODES[mode]
 
@@ -148,6 +188,13 @@ class App:
         for (title, _), name in zip(self.sections, info["sections"]):
             title.config(text=name)
         self.note.config(text=info["note"])
+
+        stage = mode == "stage"
+        for widget in (self.level_label, self.level_box):
+            widget.grid_remove() if stage else widget.grid()
+        (self.side if stage else self.line_card).pack_forget()
+        (self.line_card if stage else self.side).pack(fill="both", expand=True)
+        self.subtitle.config(wraplength=round(NAME_WIDTH * self.scale) if stage else 0)
         self.footer.config(text=f"台版 {self.cat_db.version}｜{info['footer']}")
 
         self.query.set("")
@@ -219,7 +266,7 @@ class App:
             wraplength=round(NAME_WIDTH * self.scale),
         )
         self.title.pack(fill="x")
-        self.subtitle = self.label(names, color=MUTED, anchor="w")
+        self.subtitle = self.label(names, color=MUTED, anchor="w", justify="left")
         self.subtitle.pack(fill="x")
 
         self.forms = tk.Frame(names, bg=CARD)
@@ -250,7 +297,7 @@ class App:
             self.right, bg=CARD, padx=14, pady=10,
             highlightthickness=1, highlightbackground=BORDER,
         )
-        card.pack(fill="both", expand=True)
+        self.side = card
 
         width = round(SIDE_WIDTH * self.scale)
         tk.Frame(card, bg=CARD, width=width, height=1).pack()
@@ -265,6 +312,48 @@ class App:
 
         self.note = self.label(card, size=8, color=MUTED, anchor="w", justify="left", wraplength=width)
         self.note.pack(side="bottom", fill="x")
+
+    def build_lines(self):
+        card = tk.Frame(
+            self.right, bg=CARD, padx=14, pady=10,
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        self.line_card = card
+        self.label(card, size=12, color=ACCENT, bold=True, anchor="w", text="出場敵人").pack(fill="x")
+
+        def big(size):
+            return round(size * self.scale)
+
+        style = ttk.Style()
+        style.configure("Lines.Treeview", font=(FONT, 10), rowheight=big(LINE_HEIGHT), foreground=TEXT)
+        style.configure("Lines.Treeview.Heading", font=(FONT, 9), foreground=MUTED)
+
+        width = big(LINE_NAME_WIDTH + sum(column[2] for column in LINE_COLUMNS))
+        note = self.label(
+            card, size=8, color=MUTED, anchor="w", justify="left",
+            wraplength=width, text=MODES["stage"]["note"],
+        )
+        note.pack(side="bottom", fill="x", pady=(8, 0))
+
+        box = tk.Frame(card, bg=CARD)
+        box.pack(fill="both", expand=True, pady=(6, 0))
+        scrollbar = tk.Scrollbar(box)
+        scrollbar.pack(side="right", fill="y")
+        self.lines = ttk.Treeview(
+            box, style="Lines.Treeview", height=8, selectmode="browse",
+            columns=[column[1] for column in LINE_COLUMNS], yscrollcommand=scrollbar.set,
+        )
+        self.lines.heading("#0", text="敵人", anchor="w")
+        self.lines.column("#0", width=big(LINE_NAME_WIDTH), stretch=False)
+        for title, key, size in LINE_COLUMNS:
+            self.lines.heading(key, text=title, anchor="w")
+            self.lines.column(key, width=big(size), stretch=False)
+        self.lines.tag_configure("boss", foreground=ACCENT)
+        self.lines.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=self.lines.yview)
+        self.lines.bind("<Double-1>", lambda event: self.open_enemy(self.lines.identify_row(event.y)))
+        self.lines.bind("<Return>", lambda _: self.open_enemy(self.lines.focus()))
+        self.line_data = []
 
     def build_tray(self):
         self.tray = create_tray(
@@ -297,14 +386,18 @@ class App:
         for _, label in self.sections + self.cells:
             label.config(text="—")
         self.clear_forms()
+        self.fill_lines([])
+        self.fit_window()
+
+    def fit_window(self):
+        self.root.geometry("")
 
     def clear_forms(self):
         for button in self.forms.winfo_children():
             button.destroy()
 
     def on_search(self):
-        db = self.cat_db if self.mode == "cat" else self.enemy_db
-        self.results = db.search(self.query.get())
+        self.results = self.dbs[self.mode].search(self.query.get())
         self.listbox.delete(0, "end")
         self.listbox.insert("end", *(self.result_text(*place) for place in self.results))
 
@@ -316,6 +409,8 @@ class App:
             self.show_message(MODES[self.mode]["missing"])
 
     def result_text(self, number, form_id=None):
+        if self.mode == "stage":
+            return " " + self.stage_db.result_text(number, form_id)
         if self.mode == "enemy":
             enemy = self.enemy_db.enemies[number]
             traits = "、".join(self.enemy_db.traits(enemy))
@@ -327,8 +422,10 @@ class App:
     def show(self, place):
         if self.mode == "cat":
             self.show_cat(*place)
-        else:
+        elif self.mode == "enemy":
             self.show_enemy(*place)
+        else:
+            self.show_stage(*place)
 
     def choose(self, index):
         self.listbox.selection_clear(0, "end")
@@ -353,23 +450,90 @@ class App:
         self.clear_forms()
         for i in range(len(self.cat_db.cats[cat_id]["forms"])):
             active = i == form_id
-            tk.Button(
-                self.forms, text=f"第 {i + 1} 型態", font=(FONT, 9), relief="flat",
-                bg=ACCENT if active else BG, fg="white" if active else TEXT,
-                command=lambda i=i: self.show_cat(cat_id, i),
-            ).pack(side="left", padx=(0, 6))
+            self.form_button(f"第 {i + 1} 型態", active, lambda i=i: self.show_cat(cat_id, i))
         self.show_image()
         self.show_stats()
+
+    def form_button(self, text, active, command):
+        tk.Button(
+            self.forms, text=text, font=(FONT, 9), relief="flat", command=command,
+            bg=ACCENT if active else BG, fg="white" if active else TEXT,
+        ).pack(side="left", padx=(0, 6))
 
     def show_enemy(self, enemy_id):
         self.current = (enemy_id,)
         self.clear_forms()
+        if self.back:
+            self.form_button("← 回到關卡", False, self.back_to_stage)
         self.show_image()
         self.show_stats()
+
+    def show_stage(self, index, map_number=None):
+        if index is None:
+            self.query.set(self.stage_db.name_of_map(map_number))
+            self.choose(self.results.index((self.stage_db.map_starts[map_number],)))
+            return
+        self.current = (index,)
+        self.show_image()
+        self.show_stats()
+
+    def show_stage_stats(self):
+        index, = self.current
+        stats = self.stage_db.stats(index, int(self.level.get()))
+        self.clear_forms()
+        if len(stats["stars"]) > 1:
+            for i, (text, _) in enumerate(stats["stars"], 1):
+                self.form_button(text, i == stats["star"], lambda i=i: self.level.set(str(i)))
+
+        self.title.config(text=stats["name"], font=(FONT, 16, "bold"))
+        self.subtitle.config(text=f"{stats['group']}・{stats['map']}")
+        self.fill_cells(stats)
+        lines = ["獎勵：" + ("、".join(stats["rewards"]) or "沒有")]
+        lines.append("出擊限制：" + ("；".join(stats["limits"]) or "沒有"))
+        text = self.bullets(lines + stats["notes"]).replace("）、", "）、 ")
+        self.detail.config(text=text)
+        self.fill_lines(stats["lines"])
+
+    def fill_lines(self, lines):
+        self.lines.delete(*self.lines.get_children())
+        self.line_data = lines
+        for i, line in enumerate(lines):
+            self.lines.insert(
+                "", "end", iid=str(i), text=" " + line["name"],
+                values=[line[column[1]] for column in LINE_COLUMNS],
+                tags=("boss",) if line["boss"] or line["base"] else (),
+            )
+        self.fill_thumbs()
+
+    def fill_thumbs(self):
+        for i, line in enumerate(self.line_data):
+            thumb = self.thumbs.get(enemy_image_path(line["enemy"]))
+            if thumb:
+                self.lines.item(str(i), image=thumb)
+
+    def open_enemy(self, row):
+        if not row:
+            return
+        line = self.line_data[int(row)]
+        back = (self.query.get(), self.current)
+        self.set_mode("enemy")
+        self.back = back
+        self.attack_percent = (line["enemy"], line["hp"], line["attack"])
+        self.level.set(str(line["hp"]))
+        self.choose(line["enemy"])
+
+    def back_to_stage(self):
+        query, place = self.back
+        self.set_mode("stage")
+        self.query.set(query)
+        self.choose(self.results.index(place))
 
     def image_paths(self):
         if self.mode == "enemy":
             return [enemy_image_path(*self.current)]
+        if self.mode == "stage":
+            lines = self.stage_db.enemy_order(*self.current)
+            return [enemy_image_path(enemy) for enemy in lines]
         cat_id, form_id = self.current
         cat = self.cat_db.cats[cat_id]
         paths = [image_path(cat_id, i, cat["eggs"]) for i in range(len(cat["forms"]))]
@@ -387,6 +551,9 @@ class App:
     def add_photo(self, path, image):
         size = (self.blank.width(), self.blank.height())
         self.photos[path] = ImageTk.PhotoImage(ImageOps.pad(image, size, Image.Resampling.LANCZOS))
+        if path.startswith("e/"):
+            size = tuple(round(n * self.scale) for n in THUMB_SIZE)
+            self.thumbs[path] = ImageTk.PhotoImage(ImageOps.pad(image, size, Image.Resampling.LANCZOS))
 
     def show_image(self):
         if self.download_timer:
@@ -432,6 +599,8 @@ class App:
                     self.picture.config(image=self.photos[path], text="")
                 else:
                     self.picture.config(image=self.blank, text="沒有圖片\n請檢查網路")
+        if self.mode == "stage":
+            self.fill_thumbs()
         if self.downloading:
             self.root.after(100, self.check_downloads)
 
@@ -440,19 +609,25 @@ class App:
             return
         if not self.level.get().isdecimal():
             return
+        if self.mode == "stage":
+            self.show_stage_stats()
+            return
 
         level = int(self.level.get())
         if self.mode == "cat":
             stats = self.cat_db.stats(*self.current, level)
             subtitle = f"{stats['rarity']}・No.{stats['id'] + 1}・Lv {stats['level']}（上限 {stats['max_level']}）"
         else:
-            stats = self.enemy_db.stats(*self.current, level)
+            attack = None
+            if self.attack_percent and self.attack_percent[:2] == (*self.current, level):
+                attack = self.attack_percent[2]
+            stats = self.enemy_db.stats(*self.current, level, attack)
             subtitle = f"No.{stats['id'] + 1}・倍率 {stats['percent']:,}%"
+            if stats["attack_percent"] != stats["percent"]:
+                subtitle += f"\n攻擊力倍率 {stats['attack_percent']:,}%"
         self.title.config(text=stats["name"], font=(FONT, 16, "bold"))
         self.subtitle.config(text=subtitle)
-        for (_, label), (_, key) in zip(self.cells, MODES[self.mode]["rows"]):
-            value = stats[key]
-            label.config(text=f"{value:,}" if isinstance(value, int) else value)
+        self.fill_cells(stats)
 
         lines = ["攻擊方式：" + stats["attack_type"]]
         if len(stats["hits"]) > 1:
@@ -467,6 +642,14 @@ class App:
         self.detail.config(text=self.bullets(lines))
         for (_, label), text in zip(self.sections, side):
             label.config(text=text)
+
+    def fill_cells(self, stats):
+        self.fit_window()
+        for (_, label), (_, key) in zip(self.cells, MODES[self.mode]["rows"]):
+            value = stats[key]
+            text = f"{value:,}" if isinstance(value, int) else value
+            size = 10 if len(text.encode()) > 18 else 14
+            label.config(text=text, font=(FONT, size, "bold"))
 
     def talent_texts(self, talents):
         normal = list(talents["normal"])
