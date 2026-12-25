@@ -10,6 +10,7 @@ from PIL import Image, ImageOps, ImageTk
 from cat_data import CatDatabase
 from cat_images import download, enemy_image_path, image_path, read_saved
 from enemy_data import EnemyDatabase
+from rank_data import CAT_STATS, ENEMY_STATS, Ranking
 from stage_data import StageDatabase
 from tray import create_tray, draw_cat
 
@@ -61,6 +62,15 @@ LINE_NAME_WIDTH = 215
 THUMB_SIZE = (36, 28)
 LINE_HEIGHT = 32
 
+RANK_WIDTH = 105
+RANK_COLUMNS = [
+    ("名稱", "name", 240), ("數值", "text", 128), ("說明", "info", 295),
+]
+
+IMAGE_BATCH = 10
+
+ALL = "全部"
+
 MODES = {
     "cat": {
         "tab": "貓咪圖鑑",
@@ -104,6 +114,11 @@ MODES = {
                 "「達標」是城堡體力或傷害到了的時候；「貓倒 30 隻」是貓咪要倒下 30 隻才會出現。",
         "footer": "經驗值是寶物全滿的數字",
     },
+    "rank": {
+        "tab": "排行榜",
+        "default": "30",
+        "footer": "寶物、研究力全滿，不含本能",
+    },
 }
 
 
@@ -113,12 +128,13 @@ class App:
         self.cat_db = CatDatabase()
         self.enemy_db = EnemyDatabase()
         self.stage_db = StageDatabase(self.enemy_db.enemies)
+        self.ranking = Ranking(self.cat_db, self.enemy_db, self.stage_db)
         self.dbs = {"cat": self.cat_db, "enemy": self.enemy_db, "stage": self.stage_db}
         self.mode = "cat"
         self.levels = {mode: info["default"] for mode, info in MODES.items()}
         self.results = []
         self.current = None
-        self.back = None
+        self.image_timer = None
         self.attack_percent = None
 
         self.scale = root.winfo_fpixels("1i") / 96
@@ -141,12 +157,15 @@ class App:
         tk.Frame(self.left, bg=BG, width=round(LEFT_WIDTH * self.scale), height=1).pack()
         self.right = tk.Frame(root, bg=BG)
         self.right.grid(row=0, column=1, sticky="ns", padx=(12, 0))
+        self.body = tk.Frame(self.left, bg=BG)
 
         self.build_tabs()
+        self.body.pack(fill="x")
         self.build_search()
         self.build_card()
         self.build_side()
         self.build_lines()
+        self.build_rank()
         self.build_tray()
         self.set_mode("cat")
         self.entry.focus_set()
@@ -172,13 +191,28 @@ class App:
     def set_mode(self, mode):
         self.levels[self.mode] = self.level.get()
         self.current = None
-        self.back = None
         self.mode = mode
+        self.back_button.pack_forget()
+        self.stop_images()
         info = MODES[mode]
 
         for name, button in self.tabs.items():
             active = name == mode
             button.config(bg=ACCENT if active else CARD, fg="white" if active else TEXT)
+        self.footer.config(text=f"台版 {self.cat_db.version}｜{info['footer']}")
+
+        rank = mode == "rank"
+        (self.body if rank else self.rank_body).pack_forget()
+        (self.rank_body if rank else self.body).pack(fill="x", before=self.footer)
+        cards = {"stage": self.line_card, "rank": self.rank_card}
+        for card in (self.side, self.line_card, self.rank_card):
+            card.pack_forget()
+        cards.get(mode, self.side).pack(fill="both", expand=True)
+        if rank:
+            self.show_rank()
+            self.ranks.focus_set()
+            return
+
         self.name_label.config(text=info["name"])
         self.level_label.config(text=info["level"])
         self.level_box.config(**info["spin"])
@@ -192,16 +226,13 @@ class App:
         stage = mode == "stage"
         for widget in (self.level_label, self.level_box):
             widget.grid_remove() if stage else widget.grid()
-        (self.side if stage else self.line_card).pack_forget()
-        (self.line_card if stage else self.side).pack(fill="both", expand=True)
         self.subtitle.config(wraplength=round(NAME_WIDTH * self.scale) if stage else 0)
-        self.footer.config(text=f"台版 {self.cat_db.version}｜{info['footer']}")
 
         self.query.set("")
         self.entry.focus_set()
 
     def build_search(self):
-        top = tk.Frame(self.left, bg=BG)
+        top = tk.Frame(self.body, bg=BG)
         top.pack(fill="x")
 
         self.name_label = self.label(top, color=MUTED)
@@ -226,7 +257,7 @@ class App:
         self.level_box.grid(row=1, column=1, padx=(10, 0), ipady=3)
         top.columnconfigure(0, weight=1)
 
-        box = tk.Frame(self.left, bg=BG)
+        box = tk.Frame(self.body, bg=BG)
         box.pack(fill="x", pady=(8, 0))
         scrollbar = tk.Scrollbar(box)
         scrollbar.pack(side="right", fill="y")
@@ -247,7 +278,7 @@ class App:
 
     def build_card(self):
         card = tk.Frame(
-            self.left, bg=CARD, padx=14, pady=10,
+            self.body, bg=CARD, padx=14, pady=10,
             highlightthickness=1, highlightbackground=BORDER,
         )
         card.pack(fill="both", pady=(10, 0))
@@ -271,6 +302,7 @@ class App:
 
         self.forms = tk.Frame(names, bg=CARD)
         self.forms.pack(fill="x", pady=(6, 0))
+        self.back_button = tk.Button(names, font=(FONT, 9), relief="flat", bg=BG, fg=TEXT)
 
         grid = tk.Frame(card, bg=CARD)
         grid.pack(fill="x", pady=8)
@@ -327,6 +359,7 @@ class App:
         style = ttk.Style()
         style.configure("Lines.Treeview", font=(FONT, 10), rowheight=big(LINE_HEIGHT), foreground=TEXT)
         style.configure("Lines.Treeview.Heading", font=(FONT, 9), foreground=MUTED)
+        self.root.option_add("*TCombobox*Listbox.font", (FONT, 10))
 
         width = big(LINE_NAME_WIDTH + sum(column[2] for column in LINE_COLUMNS))
         note = self.label(
@@ -335,25 +368,100 @@ class App:
         )
         note.pack(side="bottom", fill="x", pady=(8, 0))
 
+        self.lines = self.build_table(card, "敵人", LINE_NAME_WIDTH, LINE_COLUMNS, self.open_enemy)
+        self.line_data = []
+
+    def build_table(self, card, title, width, columns, on_open, height=8):
         box = tk.Frame(card, bg=CARD)
         box.pack(fill="both", expand=True, pady=(6, 0))
         scrollbar = tk.Scrollbar(box)
         scrollbar.pack(side="right", fill="y")
-        self.lines = ttk.Treeview(
-            box, style="Lines.Treeview", height=8, selectmode="browse",
-            columns=[column[1] for column in LINE_COLUMNS], yscrollcommand=scrollbar.set,
+        table = ttk.Treeview(
+            box, style="Lines.Treeview", height=height, selectmode="browse",
+            columns=[column[1] for column in columns], yscrollcommand=scrollbar.set,
         )
-        self.lines.heading("#0", text="敵人", anchor="w")
-        self.lines.column("#0", width=big(LINE_NAME_WIDTH), stretch=False)
-        for title, key, size in LINE_COLUMNS:
-            self.lines.heading(key, text=title, anchor="w")
-            self.lines.column(key, width=big(size), stretch=False)
-        self.lines.tag_configure("boss", foreground=ACCENT)
-        self.lines.pack(side="left", fill="both", expand=True)
-        scrollbar.config(command=self.lines.yview)
-        self.lines.bind("<Double-1>", lambda event: self.open_enemy(self.lines.identify_row(event.y)))
-        self.lines.bind("<Return>", lambda _: self.open_enemy(self.lines.focus()))
-        self.line_data = []
+        table.heading("#0", text=title, anchor="w")
+        table.column("#0", width=round(width * self.scale), stretch=False)
+        for title, key, size in columns:
+            table.heading(key, text=title, anchor="w")
+            table.column(key, width=round(size * self.scale), stretch=False)
+        table.tag_configure("boss", foreground=ACCENT)
+        table.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=table.yview)
+        table.bind("<Double-1>", lambda event: on_open(table.identify_row(event.y)))
+        table.bind("<Return>", lambda _: on_open(table.focus()))
+        return table
+
+    def build_rank(self):
+        self.rank_body = tk.Frame(self.left, bg=BG)
+        self.rank_who = "cat"
+        self.rank_choice = {"cat": ("hp", True), "enemy": ("hp", True)}
+        self.rank_rows = []
+
+        def section(text):
+            self.label(self.rank_body, color=MUTED, text=text).pack(anchor="w", pady=(8, 2))
+            frame = tk.Frame(self.rank_body, bg=BG)
+            frame.pack(fill="x")
+            return frame
+
+        def buttons(frame, texts, command, columns):
+            result = []
+            for i, text in enumerate(texts):
+                button = tk.Button(
+                    frame, text=text, font=(FONT, 11), relief="flat",
+                    command=lambda i=i: command(i),
+                )
+                button.grid(row=i // columns, column=i % columns, sticky="we", padx=2, pady=2)
+                frame.columnconfigure(i % columns, weight=1, uniform="rank")
+                result.append(button)
+            return result
+
+        self.who_buttons = buttons(section("排誰"), ["貓咪", "敵人"], self.choose_who, 2)
+        self.stat_buttons = buttons(section("比什麼"), [""] * len(CAT_STATS), self.choose_stat, 3)
+        self.order_buttons = buttons(
+            section("順序"), ["從大到小", "從小到大"], lambda i: self.choose_order(i == 0), 2,
+        )
+
+        self.filters = section("篩選")
+        self.filters.columnconfigure(1, weight=1)
+        self.rank_trait = tk.StringVar(value=ALL)
+        self.rank_rarity = tk.StringVar(value=ALL)
+        self.rank_level = tk.StringVar(value=MODES["rank"]["default"])
+        self.trait_box = ttk.Combobox(self.filters, textvariable=self.rank_trait)
+        self.rarity_box = ttk.Combobox(
+            self.filters, textvariable=self.rank_rarity,
+            values=[ALL] + self.cat_db.data["rarities"],
+        )
+        level_box = tk.Spinbox(
+            self.filters, textvariable=self.rank_level, from_=1, to=130, width=5,
+            font=(FONT, 11), fg=TEXT, relief="solid", bd=1,
+        )
+        for box in (self.trait_box, self.rarity_box):
+            box.config(state="readonly", font=(FONT, 11))
+            box.bind("<<ComboboxSelected>>", lambda _: self.show_rank())
+        self.rank_level.trace_add("write", lambda *_: self.show_rank())
+
+        self.cat_filters = []
+        for row, (text, widget) in enumerate(
+            [("屬性", self.trait_box), ("稀有度", self.rarity_box), ("等級", level_box)]
+        ):
+            name = self.label(self.filters, color=TEXT, text=text)
+            name.grid(row=row, column=0, sticky="w", padx=(2, 10), pady=3)
+            widget.grid(row=row, column=1, sticky="we" if row < 2 else "w", pady=3)
+            if row:
+                self.cat_filters += [name, widget]
+
+        self.rank_card = tk.Frame(
+            self.right, bg=CARD, padx=14, pady=10,
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        self.rank_title = self.label(self.rank_card, size=12, color=ACCENT, bold=True, anchor="w")
+        self.rank_title.pack(fill="x")
+        self.rank_note = self.label(self.rank_card, size=8, color=MUTED, anchor="w", justify="left")
+        self.rank_note.pack(side="bottom", fill="x", pady=(8, 0))
+        self.ranks = self.build_table(
+            self.rank_card, "名次", RANK_WIDTH, RANK_COLUMNS, self.open_rank, height=13,
+        )
 
     def build_tray(self):
         self.tray = create_tray(
@@ -387,10 +495,6 @@ class App:
             label.config(text="—")
         self.clear_forms()
         self.fill_lines([])
-        self.fit_window()
-
-    def fit_window(self):
-        self.root.geometry("")
 
     def clear_forms(self):
         for button in self.forms.winfo_children():
@@ -463,8 +567,6 @@ class App:
     def show_enemy(self, enemy_id):
         self.current = (enemy_id,)
         self.clear_forms()
-        if self.back:
-            self.form_button("← 回到關卡", False, self.back_to_stage)
         self.show_image()
         self.show_stats()
 
@@ -515,15 +617,146 @@ class App:
         if not row:
             return
         line = self.line_data[int(row)]
-        back = (self.query.get(), self.current)
+        query, place = self.query.get(), self.current
         self.set_mode("enemy")
-        self.back = back
+        self.show_back("← 回到關卡", lambda: self.back_to_stage(query, place))
         self.attack_percent = (line["enemy"], line["hp"], line["attack"])
         self.level.set(str(line["hp"]))
         self.choose(line["enemy"])
 
-    def back_to_stage(self):
-        query, place = self.back
+    def show_back(self, text, command):
+        self.back_button.config(text=text, command=command)
+        self.back_button.pack(anchor="w", pady=(6, 0))
+
+    def choose_who(self, index):
+        self.rank_who = ("cat", "enemy")[index]
+        self.rank_trait.set(ALL)
+        self.show_rank()
+
+    def rank_stats(self):
+        return CAT_STATS if self.rank_who == "cat" else ENEMY_STATS
+
+    def choose_stat(self, index):
+        _, key, high = self.rank_stats()[index]
+        self.rank_choice[self.rank_who] = (key, high)
+        self.show_rank()
+
+    def choose_order(self, high):
+        key, _ = self.rank_choice[self.rank_who]
+        self.rank_choice[self.rank_who] = (key, high)
+        self.show_rank()
+
+    def show_rank(self):
+        if self.mode != "rank" or not self.rank_level.get().isdecimal():
+            return
+        who, stats = self.rank_who, self.rank_stats()
+        key, high = self.rank_choice[who]
+        cat = who == "cat"
+
+        def paint(button, active):
+            button.config(bg=ACCENT if active else CARD, fg="white" if active else TEXT)
+
+        paint(self.who_buttons[0], cat)
+        paint(self.who_buttons[1], not cat)
+        paint(self.order_buttons[0], high)
+        paint(self.order_buttons[1], not high)
+        for button, (text, name, _) in zip(self.stat_buttons, stats):
+            button.config(text=text)
+            paint(button, name == key)
+        for widget in self.cat_filters:
+            widget.grid() if cat else widget.grid_remove()
+        self.trait_box.config(values=[ALL] + self.ranking.trait_names[who])
+
+        trait = None if self.rank_trait.get() == ALL else self.rank_trait.get()
+        if cat:
+            names = self.cat_db.data["rarities"]
+            rarity = self.rank_rarity.get()
+            rarity = None if rarity == ALL else names.index(rarity)
+            level = int(self.rank_level.get())
+            self.rank_rows = self.ranking.rank_cats(key, high, level, rarity, trait)
+            note = (
+                "點兩下貓咪，可以看完整的數值。只列出前 100 名，精靈不能自己派出來，所以不算。\n"
+                "每隻貓只列一個型態，就是排在最前面的那個；等級超過上限的貓，用上限來算。\n"
+                "選屬性時，只列出能力是針對那個屬性的貓。"
+            )
+        else:
+            self.rank_rows = self.ranking.rank_enemies(key, high, trait)
+            note = (
+                "點兩下敵人，可以看完整的數值。只列出前 100 名。\n"
+                "全部用倍率 100% 來比，關卡裡的敵人會再乘上倍率。\n"
+                "只會當敵城、或沒有出場過的敵人不算。"
+            )
+
+        title = next(text for text, name, _ in stats if name == key)
+        self.rank_title.config(text=f"{'貓咪' if cat else '敵人'}{title}排行榜（{'從大到小' if high else '從小到大'}）")
+        self.rank_note.config(text=note)
+        self.ranks.heading("text", text=title)
+        self.ranks.delete(*self.ranks.get_children())
+        for i, row in enumerate(self.rank_rows):
+            self.ranks.insert(
+                "", "end", iid=str(i), text=f" {row['rank']}",
+                values=[row[column[1]] for column in RANK_COLUMNS],
+                tags=("boss",) if row["rank"] <= 3 else (),
+            )
+        self.stop_images()
+        self.load_images(0, [])
+
+    def rank_path(self, row):
+        place = row["place"]
+        if len(place) == 1:
+            return enemy_image_path(*place)
+        return image_path(*place, self.cat_db.cats[place[0]]["eggs"])
+
+    def stop_images(self):
+        if self.image_timer:
+            self.root.after_cancel(self.image_timer)
+            self.image_timer = None
+
+    def load_images(self, start, missing):
+        self.image_timer = None
+        for i, row in enumerate(self.rank_rows[start:start + IMAGE_BATCH], start):
+            path = self.rank_path(row)
+            if self.get_photo(path):
+                self.ranks.item(str(i), image=self.thumbs[path])
+            else:
+                missing.append(path)
+        start += IMAGE_BATCH
+        if start < len(self.rank_rows):
+            self.image_timer = self.root.after(1, self.load_images, start, missing)
+        elif missing:
+            self.image_timer = self.root.after(DOWNLOAD_DELAY, self.download_rank, missing)
+
+    def download_rank(self, missing):
+        self.image_timer = None
+        self.start_download(missing)
+
+    def fill_rank_image(self, path):
+        for i, row in enumerate(self.rank_rows):
+            if self.rank_path(row) == path:
+                self.ranks.item(str(i), image=self.thumbs[path])
+
+    def open_rank(self, row):
+        if not row:
+            return
+        place = self.rank_rows[int(row)]["place"]
+        if len(place) == 1:
+            self.set_mode("enemy")
+            self.level.set("100")
+            self.choose(*place)
+        else:
+            self.set_mode("cat")
+            self.level.set(self.rank_level.get())
+            self.query.set(self.cat_db.cats[place[0]]["forms"][place[1]]["name"])
+            self.choose(self.results.index(place))
+        self.show_back("← 回到排行榜", lambda: self.back_to_rank(row))
+
+    def back_to_rank(self, row):
+        self.set_mode("rank")
+        self.ranks.selection_set(row)
+        self.ranks.focus(row)
+        self.ranks.see(row)
+
+    def back_to_stage(self, query, place):
         self.set_mode("stage")
         self.query.set(query)
         self.choose(self.results.index(place))
@@ -551,9 +784,8 @@ class App:
     def add_photo(self, path, image):
         size = (self.blank.width(), self.blank.height())
         self.photos[path] = ImageTk.PhotoImage(ImageOps.pad(image, size, Image.Resampling.LANCZOS))
-        if path.startswith("e/"):
-            size = tuple(round(n * self.scale) for n in THUMB_SIZE)
-            self.thumbs[path] = ImageTk.PhotoImage(ImageOps.pad(image, size, Image.Resampling.LANCZOS))
+        size = tuple(round(n * self.scale) for n in THUMB_SIZE)
+        self.thumbs[path] = ImageTk.PhotoImage(ImageOps.pad(image, size, Image.Resampling.LANCZOS))
 
     def show_image(self):
         if self.download_timer:
@@ -592,6 +824,8 @@ class App:
             self.downloading.discard(path)
             if image:
                 self.add_photo(path, image)
+                if self.mode == "rank":
+                    self.fill_rank_image(path)
             if self.current is None:
                 continue
             if self.image_paths()[0] == path:
@@ -644,7 +878,6 @@ class App:
             label.config(text=text)
 
     def fill_cells(self, stats):
-        self.fit_window()
         for (_, label), (_, key) in zip(self.cells, MODES[self.mode]["rows"]):
             value = stats[key]
             text = f"{value:,}" if isinstance(value, int) else value

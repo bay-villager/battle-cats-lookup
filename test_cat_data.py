@@ -3,11 +3,13 @@ import unittest
 from cat_data import CatDatabase
 from cat_images import enemy_image_path, image_path
 from enemy_data import EnemyDatabase
+from rank_data import CAT_STATS, ENEMY_STATS, Ranking
 from stage_data import StageDatabase
 
 db = CatDatabase()
 enemies = EnemyDatabase()
 stages = StageDatabase(enemies.enemies)
+ranking = Ranking(db, enemies, stages)
 
 
 class TestCatData(unittest.TestCase):
@@ -158,6 +160,48 @@ class TestStageData(unittest.TestCase):
                 self.assertTrue(stats["name"] and stats["map"] and stats["lines"])
                 unknown += "未知的獎勵" in "".join(stats["rewards"])
         self.assertLess(unknown, 5)
+
+
+class TestRanking(unittest.TestCase):
+    def test_every_ranking_is_sorted(self):
+        for high in (True, False):
+            tables = [ranking.rank_cats(key, high, 30) for _, key, _ in CAT_STATS]
+            tables += [ranking.rank_enemies(key, high) for _, key, _ in ENEMY_STATS]
+            for rows in tables:
+                values = [row["value"] for row in rows]
+                self.assertEqual(len(rows), 100)
+                self.assertEqual(values, sorted(values, reverse=high))
+
+    def test_first_place(self):
+        best = max(
+            db.stats(cat_id, form_id, 30)["hp"]
+            for cat_id in ranking.cats for form_id in range(len(db.cats[cat_id]["forms"]))
+        )
+        first = ranking.rank_cats("hp", True, 30)[0]
+        self.assertEqual(first["value"], best)
+        self.assertEqual(db.stats(*first["place"], 30)["hp"], best)
+
+    def test_one_row_per_cat(self):
+        rows = ranking.rank_cats("dps", True, 30, limit=9999)
+        self.assertEqual(len({row["place"][0] for row in rows}), len(rows))
+        self.assertEqual(len(rows), len(ranking.cats))
+
+    def test_same_rank(self):
+        rows = [{"value": value, "place": (i,)} for i, value in enumerate([5, 9, 5, 1])]
+        rows = ranking.give_places(rows, True, 10)
+        self.assertEqual([row["rank"] for row in rows], [1, 2, 2, 4])
+
+    def test_filters(self):
+        for row in ranking.rank_cats("hp", True, 30, rarity=2, trait="紅色敵人"):
+            stats = db.stats(*row["place"], 30)
+            self.assertEqual(stats["rarity"], "稀有")
+            self.assertIn("紅色敵人", stats["traits"])
+        for row in ranking.rank_enemies("hp", True, "惡魔"):
+            self.assertIn("惡魔", enemies.stats(*row["place"], 100)["traits"])
+
+    def test_not_ranked(self):
+        self.assertFalse([i for i in ranking.cats if "」的精靈" in db.cats[i]["forms"][0]["name"]])
+        self.assertNotIn("波動塔", [enemies.enemies[i]["name"] for i in ranking.walkers])
 
 
 if __name__ == "__main__":
