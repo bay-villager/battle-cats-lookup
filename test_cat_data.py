@@ -1,15 +1,24 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
+from account import AccountError, Accounts, make_code, read_code
+from advise import Advisor
 from cat_data import CatDatabase
 from cat_images import enemy_image_path, image_path
 from enemy_data import EnemyDatabase
+from gacha_data import GachaDatabase
 from rank_data import CAT_STATS, ENEMY_STATS, Ranking
 from stage_data import StageDatabase
+from update_data import convert_gacha
 
 db = CatDatabase()
 enemies = EnemyDatabase()
 stages = StageDatabase(enemies.enemies)
 ranking = Ranking(db, enemies, stages)
+gacha = GachaDatabase()
+advisor = Advisor(db, enemies, stages)
 
 
 class TestCatData(unittest.TestCase):
@@ -202,6 +211,107 @@ class TestRanking(unittest.TestCase):
     def test_not_ranked(self):
         self.assertFalse([i for i in ranking.cats if "」的精靈" in db.cats[i]["forms"][0]["name"]])
         self.assertNotIn("波動塔", [enemies.enemies[i]["name"] for i in ranking.walkers])
+
+
+class TestGacha(unittest.TestCase):
+    def test_chances(self):
+        pools = [
+            {"type": "rare", "tw_name": "測試", "group_rates": [0, 7000, 3000, 0, 0],
+             "group_items": [[], [["unit", 1], ["unit", 1], ["unit", 2]], [["unit", 3]], [], []]},
+            {"type": "event", "tw_name": "活動", "group_rates": [1000, 0, 9000, 1, 0, 0, 0, 0, 0, 0],
+             "group_items": [[["unit", 3]], [["item", 5]], [], [], []]},
+            {"type": "event", "tw_name": "沒有公布", "group_items": [[["unit", 4]], [], [], [], []]},
+        ]
+        data = convert_gacha(pools, [{"obtain": ""}, {"obtain": "送的"}])
+        self.assertEqual(data["chances"]["1"], [[0, 46.666667]])
+        self.assertEqual(data["chances"]["2"], [[0, 23.333333]])
+        self.assertEqual(data["chances"]["3"], [[0, 30.0], [1, 10.0]])
+        self.assertNotIn("4", data["chances"])
+        self.assertEqual(data["obtain"], {"1": "送的"})
+
+    def test_every_cat_has_a_line(self):
+        for cat_id in range(len(db.cats)):
+            self.assertTrue(gacha.lines(cat_id))
+            for _, percent in gacha.chances(cat_id):
+                self.assertTrue(0 < percent <= 100)
+
+    def test_not_in_gacha(self):
+        self.assertEqual(gacha.lines(db.search("覺醒姆特貓")[0][0])[0], "轉蛋抽不到")
+
+
+class TestAccounts(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "accounts.json"
+        self.accounts = Accounts(db.cats, self.path)
+
+    def test_register_and_login(self):
+        self.accounts.register(" 小明 ", "abcd1")
+        self.accounts.set_cat(0, 3, 20)
+        self.accounts.set_cat(1, 1, 5)
+        self.accounts.set_cat(1, 0, 5)
+        other = Accounts(db.cats, self.path)
+        with self.assertRaises(AccountError):
+            other.login("小明", "wrong")
+        self.assertIsNone(other.name)
+        other.login("小明", "abcd1")
+        self.assertEqual(other.cats, {0: [3, 20]})
+
+    def test_password_is_not_saved(self):
+        self.accounts.register("小明", "secret99")
+        self.assertNotIn("secret99", self.path.read_text(encoding="utf-8"))
+
+    def test_bad_register(self):
+        self.accounts.register("小明", "abcd1")
+        for name, password in (("小明", "abcd1"), ("", "abcd1"), ("小華", "123"), ("字" * 21, "abcd1")):
+            with self.assertRaises(AccountError):
+                self.accounts.register(name, password)
+
+    def test_delete(self):
+        self.accounts.register("小明", "abcd1")
+        self.accounts.delete()
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {})
+
+    def test_code(self):
+        cats = {0: [3, 20], 107: [2, 50]}
+        self.assertEqual(read_code(make_code(cats), db.cats), cats)
+        self.assertEqual(read_code(make_code({0: [9, 999]}), db.cats), {0: [3, 110]})
+        for code in ("", "hello", "CAT1:@@@", make_code(cats)[:-5], make_code({99999: [1, 1]})):
+            with self.assertRaises(AccountError):
+                read_code(code, db.cats)
+
+
+class TestAdvisor(unittest.TestCase):
+    def test_only_owned_cats(self):
+        owned = {i: [1, 20] for i in range(0, 60, 2)}
+        for index in range(0, len(stages.stages), 200):
+            for team in advisor.recommend(index, 1, owned):
+                for cat in team["cats"]:
+                    self.assertIn(cat["place"][0], owned)
+                    self.assertEqual((cat["place"][1], cat["level"]), (0, 20))
+                    self.assertTrue(cat["reasons"])
+        self.assertFalse(any(team["cats"] for team in advisor.recommend(0, 1, {})))
+
+    def test_no_repeat(self):
+        for index in range(0, len(stages.stages), 200):
+            places = [cat["place"][0] for team in advisor.recommend(index, 1) for cat in team["cats"]]
+            self.assertEqual(len(places), len(set(places)))
+            self.assertLessEqual(len(places), 10)
+
+    def test_follows_limits(self):
+        index = stages.search("天搖地動")[0][0]
+        for team in advisor.recommend(index, 4):
+            for cat in team["cats"]:
+                self.assertIn(db.cats[cat["place"][0]]["rarity"], (1, 2))
+
+    def test_strong_against_trait(self):
+        red = {"trait": 1, "immunity": 0, "range": 0, "abilities": []}
+        self.assertEqual(advisor.power({"trait": 1}, {28: []}, red), (4, 1))
+        self.assertEqual(advisor.power({"trait": 2}, {28: []}, red), (1, 1))
+        metal = red | {"trait": 8}
+        self.assertEqual(advisor.power({"trait": 0}, {}, metal)[0], 0)
+        self.assertEqual(advisor.power({"trait": 0}, {4: [50]}, metal)[0], 1)
 
 
 if __name__ == "__main__":

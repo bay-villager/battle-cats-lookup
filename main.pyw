@@ -3,13 +3,16 @@ import queue
 import sys
 import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 from PIL import Image, ImageOps, ImageTk
 
+from account import AccountError, Accounts, make_code, read_code
+from advise import Advisor
 from cat_data import CatDatabase
 from cat_images import download, enemy_image_path, image_path, read_saved
 from enemy_data import EnemyDatabase
+from gacha_data import GachaDatabase
 from rank_data import CAT_STATS, ENEMY_STATS, Ranking
 from stage_data import StageDatabase
 from tray import create_tray, draw_cat
@@ -62,6 +65,15 @@ LINE_NAME_WIDTH = 215
 THUMB_SIZE = (36, 28)
 LINE_HEIGHT = 32
 
+ADVICE_NAME_WIDTH = 270
+ADVICE_COLUMNS = [
+    ("工作", "role", 60), ("等級", "level", 60), ("推薦的原因", "why", 378),
+]
+
+MINE_NAME_WIDTH = 330
+MINE_COLUMNS = [("稀有度", "rarity", 110), ("型態", "form", 100), ("等級", "level", 80)]
+MINE_HEIGHT = 13
+
 RANK_WIDTH = 105
 RANK_COLUMNS = [
     ("名稱", "name", 240), ("數值", "text", 128), ("說明", "info", 295),
@@ -79,10 +91,11 @@ MODES = {
         "default": "30",
         "spin": {"from_": 1, "to": 130, "increment": 1},
         "rows": STAT_ROWS,
-        "sections": ("本能", "超本能"),
+        "sections": ("本能", "超本能", "抽到的機率"),
         "hint": "輸入貓咪名稱，數值就會自動出現",
         "missing": "找不到這隻貓，檢查一下有沒有打錯字",
-        "note": "「3→30」代表 1 級是 3，最高級是 30。\n本能要第 3 型態以上才能用。",
+        "note": "「3→30」代表 1 級是 3，最高級是 30。\n本能要第 3 型態以上才能用。\n"
+                "機率是那個轉蛋開放時，抽一次會中的機會；內容常常會換，以遊戲裡寫的為準。",
         "footer": "寶物、研究力全滿，不含本能｜成本為第二章",
     },
     "enemy": {
@@ -119,6 +132,11 @@ MODES = {
         "default": "30",
         "footer": "寶物、研究力全滿，不含本能",
     },
+    "mine": {
+        "tab": "我的貓咪",
+        "default": "30",
+        "footer": "帳號和貓咪只存在這台電腦",
+    },
 }
 
 
@@ -129,6 +147,9 @@ class App:
         self.enemy_db = EnemyDatabase()
         self.stage_db = StageDatabase(self.enemy_db.enemies)
         self.ranking = Ranking(self.cat_db, self.enemy_db, self.stage_db)
+        self.gacha = GachaDatabase()
+        self.advisor = Advisor(self.cat_db, self.enemy_db, self.stage_db)
+        self.accounts = Accounts(self.cat_db.cats)
         self.dbs = {"cat": self.cat_db, "enemy": self.enemy_db, "stage": self.stage_db}
         self.mode = "cat"
         self.levels = {mode: info["default"] for mode, info in MODES.items()}
@@ -166,6 +187,7 @@ class App:
         self.build_side()
         self.build_lines()
         self.build_rank()
+        self.build_mine()
         self.build_tray()
         self.set_mode("cat")
         self.entry.focus_set()
@@ -201,16 +223,18 @@ class App:
             button.config(bg=ACCENT if active else CARD, fg="white" if active else TEXT)
         self.footer.config(text=f"台版 {self.cat_db.version}｜{info['footer']}")
 
-        rank = mode == "rank"
-        (self.body if rank else self.rank_body).pack_forget()
-        (self.rank_body if rank else self.body).pack(fill="x", before=self.footer)
-        cards = {"stage": self.line_card, "rank": self.rank_card}
-        for card in (self.side, self.line_card, self.rank_card):
-            card.pack_forget()
+        bodies = {"rank": self.rank_body, "mine": self.mine_body}
+        cards = {"stage": self.line_card, "rank": self.rank_card, "mine": self.mine_card}
+        for frame in (self.body, *bodies.values(), self.side, *cards.values()):
+            frame.pack_forget()
+        bodies.get(mode, self.body).pack(fill="x", before=self.footer)
         cards.get(mode, self.side).pack(fill="both", expand=True)
-        if rank:
+        if mode == "rank":
             self.show_rank()
             self.ranks.focus_set()
+            return
+        if mode == "mine":
+            self.show_mine()
             return
 
         self.name_label.config(text=info["name"])
@@ -221,6 +245,12 @@ class App:
             name_label.config(text=name)
         for (title, _), name in zip(self.sections, info["sections"]):
             title.config(text=name)
+        for widget in self.sections[2]:
+            widget.pack_forget()
+        if mode == "cat":
+            title, label = self.sections[2]
+            title.pack(fill="x")
+            label.pack(fill="x", pady=(2, 12))
         self.note.config(text=info["note"])
 
         stage = mode == "stage"
@@ -335,7 +365,7 @@ class App:
         tk.Frame(card, bg=CARD, width=width, height=1).pack()
 
         self.sections = []
-        for _ in range(2):
+        for _ in range(3):
             title = self.label(card, size=12, color=ACCENT, bold=True, anchor="w")
             title.pack(fill="x")
             label = self.label(card, anchor="nw", justify="left", wraplength=width)
@@ -351,7 +381,17 @@ class App:
             highlightthickness=1, highlightbackground=BORDER,
         )
         self.line_card = card
-        self.label(card, size=12, color=ACCENT, bold=True, anchor="w", text="出場敵人").pack(fill="x")
+        head = tk.Frame(card, bg=CARD)
+        head.pack(fill="x")
+        self.stage_view = "lines"
+        self.view_buttons = {}
+        for view, text in (("lines", "出場敵人"), ("advice", "這關適合的角色")):
+            button = tk.Button(
+                head, text=text, font=(FONT, 11, "bold"), relief="flat", padx=12,
+                command=lambda view=view: self.show_view(view),
+            )
+            button.pack(side="left", padx=(0, 6))
+            self.view_buttons[view] = button
 
         def big(size):
             return round(size * self.scale)
@@ -362,14 +402,116 @@ class App:
         self.root.option_add("*TCombobox*Listbox.font", (FONT, 10))
 
         width = big(LINE_NAME_WIDTH + sum(column[2] for column in LINE_COLUMNS))
+        self.line_view = tk.Frame(card, bg=CARD)
         note = self.label(
-            card, size=8, color=MUTED, anchor="w", justify="left",
+            self.line_view, size=8, color=MUTED, anchor="w", justify="left",
             wraplength=width, text=MODES["stage"]["note"],
         )
         note.pack(side="bottom", fill="x", pady=(8, 0))
 
-        self.lines = self.build_table(card, "敵人", LINE_NAME_WIDTH, LINE_COLUMNS, self.open_enemy)
+        self.lines = self.build_table(
+            self.line_view, "敵人", LINE_NAME_WIDTH, LINE_COLUMNS, self.open_enemy,
+        )
+        self.build_advice(card, width)
+        self.show_view("lines")
         self.line_data = []
+
+    def build_advice(self, card, width):
+        self.advice_view = tk.Frame(card, bg=CARD)
+        self.only_mine = tk.BooleanVar(value=True)
+        self.mine_check = tk.Checkbutton(
+            self.advice_view, text="只從我有的貓咪裡面挑", variable=self.only_mine,
+            font=(FONT, 10), bg=CARD, fg=TEXT, activebackground=CARD, command=self.show_advice,
+        )
+        self.mine_check.pack(anchor="w", pady=(6, 0))
+        note = self.label(
+            self.advice_view, size=8, color=MUTED, anchor="w", justify="left", wraplength=width,
+            text="點一下角色看完整的原因，點兩下看他的數值。\n"
+                 "這是用屬性、能力、射程、傷害算出來的建議，沒有真的打過，不保證一定會贏。",
+        )
+        note.pack(side="bottom", fill="x", pady=(8, 0))
+        self.advice_text = self.label(
+            self.advice_view, anchor="nw", justify="left", wraplength=width, height=3,
+        )
+        self.advice_text.pack(side="bottom", fill="x", pady=(8, 0))
+        self.advice = self.build_table(
+            self.advice_view, "角色", ADVICE_NAME_WIDTH, ADVICE_COLUMNS, self.open_advice, height=10,
+        )
+        self.advice.bind("<<TreeviewSelect>>", lambda _: self.show_reason())
+        self.advice_rows = []
+
+    def show_view(self, view):
+        self.stage_view = view
+        for name, button in self.view_buttons.items():
+            active = name == view
+            button.config(bg=ACCENT if active else BG, fg="white" if active else TEXT)
+        self.line_view.pack_forget()
+        self.advice_view.pack_forget()
+        (self.line_view if view == "lines" else self.advice_view).pack(fill="both", expand=True)
+        self.show_advice()
+
+    def show_advice(self):
+        if self.mode != "stage" or self.stage_view != "advice":
+            return
+        self.advice.delete(*self.advice.get_children())
+        self.advice_rows = []
+        login = self.accounts.name is not None
+        self.mine_check.config(
+            state="normal" if login else "disabled",
+            text="只從我有的貓咪裡面挑" if login else "只從我有的貓咪裡面挑（要先到「我的貓咪」登入）",
+        )
+        if self.current is None:
+            self.advice_text.config(text="先選一個關卡")
+            return
+        owned = self.accounts.cats if login and self.only_mine.get() else None
+        if owned == {}:
+            self.advice_text.config(text="你還沒有輸入貓咪，先到「我的貓咪」一格一格填好")
+            return
+
+        for team in self.advisor.recommend(*self.current, int(self.level.get()), owned):
+            self.advice_rows += [cat | {"role": team["role"]} for cat in team["cats"]]
+        for i, row in enumerate(self.advice_rows):
+            self.advice.insert(
+                "", "end", iid=str(i), text=" " + row["name"],
+                values=[row["role"], row["level"], "；".join(row["reasons"])],
+            )
+        if self.advice_rows:
+            self.advice.selection_set("0")
+        else:
+            self.advice_text.config(text="這一關的出擊限制太嚴格，你沒有可以用的貓咪")
+        self.fill_advice_images(True)
+
+    def fill_advice_images(self, start=False):
+        missing = []
+        for i, row in enumerate(self.advice_rows):
+            path = self.rank_path(row)
+            if self.get_photo(path):
+                self.advice.item(str(i), image=self.thumbs[path])
+            else:
+                missing.append(path)
+        if start and missing:
+            self.start_download(missing)
+
+    def show_reason(self):
+        selected = self.advice.selection()
+        if selected:
+            row = self.advice_rows[int(selected[0])]
+            self.advice_text.config(text=f"{row['role']}・{row['name']}：" + "；".join(row["reasons"]))
+
+    def open_advice(self, row):
+        if not row:
+            return
+        cat = self.advice_rows[int(row)]
+        query, place = self.query.get(), self.current
+        star = self.level.get()
+        self.open_cat(cat["place"], cat["level"])
+        self.show_back("← 回到關卡", lambda: self.back_to_stage(query, place, star))
+
+    def open_cat(self, place, level):
+        self.set_mode("cat")
+        self.level.set(str(level))
+        self.query.set(self.cat_db.cats[place[0]]["forms"][place[1]]["name"])
+        self.choose(self.results.index(place))
 
     def build_table(self, card, title, width, columns, on_open, height=8):
         box = tk.Frame(card, bg=CARD)
@@ -463,6 +605,343 @@ class App:
             self.rank_card, "名次", RANK_WIDTH, RANK_COLUMNS, self.open_rank, height=13,
         )
 
+    def build_mine(self):
+        self.mine_body = tk.Frame(self.left, bg=BG)
+        self.login_view = tk.Frame(self.mine_body, bg=BG)
+        self.cell_view = tk.Frame(self.mine_body, bg=BG)
+        self.filling = True
+        self.build_login()
+        self.build_cell()
+
+        self.mine_card = tk.Frame(
+            self.right, bg=CARD, padx=14, pady=10,
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        self.mine_title = self.label(self.mine_card, size=12, color=ACCENT, bold=True, anchor="w")
+        self.mine_title.pack(fill="x")
+        bar = tk.Frame(self.mine_card, bg=CARD)
+        bar.pack(fill="x", pady=(6, 0))
+        self.label(bar, text="找貓咪").pack(side="left")
+        self.mine_query = tk.StringVar()
+        tk.Entry(
+            bar, textvariable=self.mine_query, font=(FONT, 11), width=14, fg=TEXT, relief="solid", bd=1,
+        ).pack(side="left", padx=(6, 12))
+        self.mine_rarity = tk.StringVar(value=ALL)
+        box = ttk.Combobox(
+            bar, textvariable=self.mine_rarity, state="readonly", font=(FONT, 11), width=9,
+            values=[ALL] + self.cat_db.data["rarities"],
+        )
+        box.pack(side="left", padx=(0, 12))
+        box.bind("<<ComboboxSelected>>", lambda _: self.list_mine())
+        self.mine_owned = tk.BooleanVar()
+        tk.Checkbutton(
+            bar, text="只看我有的", variable=self.mine_owned, font=(FONT, 10),
+            bg=CARD, fg=TEXT, activebackground=CARD, command=self.list_mine,
+        ).pack(side="left")
+        self.mine_query.trace_add("write", lambda *_: self.list_mine())
+
+        self.mine = self.build_table(
+            self.mine_card, "貓咪", MINE_NAME_WIDTH, MINE_COLUMNS,
+            lambda row: self.cell_level_box.focus_set(), height=MINE_HEIGHT,
+        )
+        self.mine.bind("<<TreeviewSelect>>", lambda _: self.show_cell())
+        scroll = self.mine.cget("yscrollcommand")
+        self.mine_timer = None
+
+        def on_scroll(first, last):
+            self.root.tk.call(scroll, first, last)
+            if not self.mine_timer:
+                self.mine_timer = self.root.after(50, self.fill_mine_images)
+
+        self.mine.config(yscrollcommand=on_scroll)
+        self.mine_rows = []
+        self.filling = False
+
+    def build_login(self):
+        view = self.login_view
+        self.label(view, size=14, bold=True, text="登入或註冊").pack(anchor="w", pady=(4, 8))
+        self.login_name = tk.StringVar()
+        self.login_password = tk.StringVar()
+        self.login_boxes = []
+        for text, variable, show in (("名字", self.login_name, ""), ("密碼", self.login_password, "●")):
+            self.label(view, color=MUTED, text=text).pack(anchor="w")
+            entry = tk.Entry(
+                view, textvariable=variable, show=show, font=(FONT, 14), fg=TEXT, relief="solid", bd=1,
+            )
+            entry.pack(fill="x", ipady=3, pady=(0, 8))
+            entry.bind("<Return>", lambda _: self.sign_in(self.accounts.login))
+            self.login_boxes.append(entry)
+        bar = tk.Frame(view, bg=BG)
+        bar.pack(fill="x")
+        for text, action in (("登入", self.accounts.login), ("註冊", self.accounts.register)):
+            tk.Button(
+                bar, text=text, font=(FONT, 11, "bold"), relief="flat", bg=ACCENT, fg="white",
+                command=lambda action=action: self.sign_in(action),
+            ).pack(side="left", fill="x", expand=True, padx=2)
+        width = round(LEFT_WIDTH * self.scale)
+        self.login_error = self.label(view, color=ACCENT, anchor="w", justify="left", wraplength=width)
+        self.login_error.pack(fill="x", pady=(8, 0))
+        self.label(
+            view, size=9, color=MUTED, anchor="w", justify="left", wraplength=width,
+            text="第一次使用請按「註冊」，接著就可以一格一格輸入你有的貓咪。\n\n"
+                 "這個帳號只能用在這個小工具，不是《貓咪大戰爭》的帳號。"
+                 "不要用你在別的地方用過的密碼；忘記密碼沒有辦法找回來。",
+        ).pack(fill="x", pady=(8, 0))
+
+    def build_cell(self):
+        view = self.cell_view
+        head = tk.Frame(view, bg=BG)
+        head.pack(fill="x", pady=(4, 8))
+        self.hello = self.label(head, size=12, bold=True)
+        self.hello.pack(side="left")
+        tk.Button(
+            head, text="登出", font=(FONT, 10), relief="flat", bg=CARD, fg=TEXT, command=self.sign_out,
+        ).pack(side="right")
+
+        card = tk.Frame(view, bg=CARD, padx=14, pady=10, highlightthickness=1, highlightbackground=BORDER)
+        card.pack(fill="x")
+        self.cell_picture = self.label(card, size=9, color=MUTED, image=self.blank, compound="center")
+        self.cell_picture.pack()
+        width = round((LEFT_WIDTH - 30) * self.scale)
+        self.cell_name = self.label(card, size=14, bold=True, wraplength=width)
+        self.cell_name.pack()
+        self.cell_info = self.label(card, color=MUTED)
+        self.cell_info.pack()
+        self.label(card, color=MUTED, text="你有這隻貓嗎？有的話是第幾型態？").pack(anchor="w", pady=(8, 2))
+        bar = tk.Frame(card, bg=CARD)
+        bar.pack(fill="x")
+        self.cell_buttons = []
+        for i in range(5):
+            button = tk.Button(
+                bar, text=f"第 {i} 型態" if i else "沒有", font=(FONT, 10), relief="flat",
+                command=lambda i=i: self.set_cell(i),
+            )
+            button.grid(row=i // 3, column=i % 3, sticky="we", padx=2, pady=2)
+            bar.columnconfigure(i % 3, weight=1, uniform="cell")
+            self.cell_buttons.append(button)
+        bar = tk.Frame(card, bg=CARD)
+        bar.pack(fill="x", pady=(8, 0))
+        self.label(bar, color=MUTED, text="等級（含 + 的等級）").pack(side="left")
+        self.cell_level = tk.StringVar(value=MODES["mine"]["default"])
+        self.cell_level.trace_add("write", lambda *_: self.change_level())
+        self.cell_level_box = tk.Spinbox(
+            bar, textvariable=self.cell_level, from_=1, to=130, width=5,
+            font=(FONT, 14), fg=TEXT, relief="solid", bd=1,
+        )
+        self.cell_level_box.pack(side="right")
+        self.cell_level_box.bind("<Return>", lambda _: self.next_cell(1))
+        bar = tk.Frame(card, bg=CARD)
+        bar.pack(fill="x", pady=(10, 0))
+        for text, step in (("← 上一格", -1), ("下一格 →", 1)):
+            tk.Button(
+                bar, text=text, font=(FONT, 11, "bold"), relief="flat", bg=ACCENT, fg="white",
+                command=lambda step=step: self.next_cell(step),
+            ).pack(side="left", fill="x", expand=True, padx=2)
+
+        bar = tk.Frame(view, bg=BG)
+        bar.pack(fill="x", pady=(10, 0))
+        for text, command in (
+            ("複製搬家代碼", self.copy_code), ("貼上搬家代碼", self.paste_code), ("刪除帳號", self.delete_account),
+        ):
+            tk.Button(
+                bar, text=text, font=(FONT, 9), relief="flat", bg=CARD, fg=TEXT, command=command,
+            ).pack(side="left", fill="x", expand=True, padx=2)
+        self.mine_message = self.label(
+            view, size=9, color=MUTED, anchor="w", justify="left", wraplength=round(LEFT_WIDTH * self.scale),
+        )
+        self.mine_message.pack(fill="x", pady=(8, 0))
+
+    def sign_in(self, action):
+        try:
+            action(self.login_name.get(), self.login_password.get())
+        except (AccountError, OSError) as error:
+            self.login_error.config(text=str(error))
+            return
+        self.show_mine()
+        if not self.accounts.cats:
+            self.mine_message.config(text="先初始化你的貓咪：一格一格選，填完按「下一格」或 Enter，會自動存檔。")
+
+    def sign_out(self):
+        self.accounts.logout()
+        self.show_mine()
+
+    def show_mine(self):
+        login = self.accounts.name is not None
+        self.login_view.pack_forget()
+        self.cell_view.pack_forget()
+        (self.cell_view if login else self.login_view).pack(fill="x")
+        self.login_password.set("")
+        self.login_error.config(text="")
+        self.mine_message.config(text="")
+        if login:
+            self.hello.config(text=self.accounts.name + " 的貓咪")
+        else:
+            self.login_boxes[0].focus_set()
+        self.list_mine()
+
+    def list_mine(self):
+        selected = self.mine.selection()
+        self.mine.delete(*self.mine.get_children())
+        self.mine_rows = []
+        if self.accounts.name is None:
+            self.mine_title.config(text="登入後就能輸入你的貓咪")
+            return
+        names = self.cat_db.data["rarities"]
+        rarity = self.mine_rarity.get()
+        found = None
+        if self.mine_query.get().strip():
+            found = {place[0] for place in self.cat_db.search(self.mine_query.get())}
+        for cat_id in self.ranking.cats:
+            cat = self.cat_db.cats[cat_id]
+            if rarity != ALL and names[cat["rarity"]] != rarity:
+                continue
+            if found is not None and cat_id not in found:
+                continue
+            if self.mine_owned.get() and cat_id not in self.accounts.cats:
+                continue
+            self.mine_rows.append(cat_id)
+            self.mine.insert("", "end", iid=str(cat_id))
+            self.fill_row(cat_id)
+        self.count_mine()
+        row = selected[0] if selected and self.mine.exists(selected[0]) else None
+        if row or self.mine_rows:
+            self.pick_cell(row or str(self.mine_rows[0]))
+
+    def count_mine(self):
+        total, owned = len(self.ranking.cats), len(self.accounts.cats)
+        self.mine_title.config(text=f"有 {owned} 隻／全部 {total} 隻")
+
+    def fill_row(self, cat_id):
+        cat = self.cat_db.cats[cat_id]
+        form, level = self.accounts.cats.get(cat_id, (0, 0))
+        self.mine.item(
+            str(cat_id), text=" " + cat["forms"][max(form - 1, 0)]["name"],
+            values=[
+                self.cat_db.data["rarities"][cat["rarity"]],
+                f"第 {form} 型態" if form else "沒有", level or "—",
+            ],
+            tags=("boss",) if form else (),
+        )
+
+    def mine_path(self, cat_id):
+        form = self.accounts.cats.get(cat_id, (1, 0))[0]
+        return image_path(cat_id, form - 1, self.cat_db.cats[cat_id]["eggs"])
+
+    def fill_mine_images(self, start=True):
+        self.mine_timer = None
+        if self.mode != "mine" or not self.mine_rows:
+            return
+        first = int(self.mine.yview()[0] * len(self.mine_rows))
+        missing = []
+        for cat_id in self.mine_rows[first:first + MINE_HEIGHT + 2]:
+            path = self.mine_path(cat_id)
+            if self.get_photo(path):
+                self.mine.item(str(cat_id), image=self.thumbs[path])
+            else:
+                missing.append(path)
+        if start and missing:
+            self.start_download(missing)
+
+    def pick_cell(self, row):
+        self.mine.selection_set(row)
+        self.mine.focus(row)
+        self.mine.see(row)
+
+    def cell_id(self):
+        selected = self.mine.selection()
+        return int(selected[0]) if selected else None
+
+    def show_cell(self):
+        cat_id = self.cell_id()
+        if cat_id is None or self.accounts.name is None:
+            return
+        cat = self.cat_db.cats[cat_id]
+        form, level = self.accounts.cats.get(cat_id, (0, None))
+        self.cell_name.config(text=cat["forms"][max(form - 1, 0)]["name"])
+        self.cell_info.config(
+            text=f"{self.cat_db.data['rarities'][cat['rarity']]}・"
+                 f"第 {self.mine_rows.index(cat_id) + 1} 格，共 {len(self.mine_rows)} 格・上限 Lv {cat['max_level']}",
+        )
+        for i, button in enumerate(self.cell_buttons):
+            button.grid() if i <= len(cat["forms"]) else button.grid_remove()
+            button.config(bg=ACCENT if i == form else BG, fg="white" if i == form else TEXT)
+        if level:
+            self.filling = True
+            self.cell_level.set(str(level))
+            self.filling = False
+        photo = self.get_photo(self.mine_path(cat_id))
+        self.cell_picture.config(image=photo or self.blank)
+        if not photo:
+            self.start_download([self.mine_path(cat_id)])
+
+    def set_cell(self, form):
+        cat_id = self.cell_id()
+        if cat_id is None:
+            return
+        level = self.cell_level.get()
+        level = int(level) if level.isdecimal() else 1
+        try:
+            self.accounts.set_cat(cat_id, form, level)
+        except (AccountError, OSError) as error:
+            self.mine_message.config(text=f"沒有存檔成功：{error}")
+            return
+        self.fill_row(cat_id)
+        self.count_mine()
+        self.show_cell()
+        self.fill_mine_images()
+
+    def change_level(self):
+        if self.filling or not self.cell_level.get().isdecimal():
+            return
+        cat_id = self.cell_id()
+        if cat_id not in self.accounts.cats:
+            return
+        form, _ = self.accounts.cats[cat_id]
+        level = int(self.cell_level.get())
+        try:
+            self.accounts.set_cat(cat_id, form, level)
+        except (AccountError, OSError) as error:
+            self.mine_message.config(text=f"沒有存檔成功：{error}")
+            return
+        self.fill_row(cat_id)
+
+    def next_cell(self, step):
+        cat_id = self.cell_id()
+        if cat_id is not None:
+            index = self.mine_rows.index(cat_id) + step
+            self.pick_cell(str(self.mine_rows[max(0, min(index, len(self.mine_rows) - 1))]))
+
+    def copy_code(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(make_code(self.accounts.cats))
+        self.mine_message.config(text="已經複製！到網站版或別台電腦按「貼上搬家代碼」，貓咪就會搬過去。")
+
+    def paste_code(self):
+        try:
+            cats = read_code(self.root.clipboard_get(), self.cat_db.cats)
+        except tk.TclError:
+            self.mine_message.config(text="剪貼簿是空的，請先複製代碼")
+            return
+        except AccountError as error:
+            self.mine_message.config(text=str(error))
+            return
+        old = len(self.accounts.cats)
+        if old and not messagebox.askyesno(
+            TITLE, f"要用代碼裡的 {len(cats)} 隻貓，換掉現在的 {old} 隻嗎？", parent=self.root,
+        ):
+            return
+        self.accounts.cats = cats
+        self.accounts.save()
+        self.list_mine()
+        self.mine_message.config(text=f"搬好了，一共 {len(cats)} 隻貓")
+
+    def delete_account(self):
+        if messagebox.askyesno(
+            TITLE, f"要刪除「{self.accounts.name}」和他的貓咪嗎？刪掉就找不回來了。", parent=self.root,
+        ):
+            self.accounts.delete()
+            self.show_mine()
+
     def build_tray(self):
         self.tray = create_tray(
             TITLE,
@@ -495,6 +974,7 @@ class App:
             label.config(text="—")
         self.clear_forms()
         self.fill_lines([])
+        self.show_advice()
 
     def clear_forms(self):
         for button in self.forms.winfo_children():
@@ -595,6 +1075,7 @@ class App:
         text = self.bullets(lines + stats["notes"]).replace("）、", "）、 ")
         self.detail.config(text=text)
         self.fill_lines(stats["lines"])
+        self.show_advice()
 
     def fill_lines(self, lines):
         self.lines.delete(*self.lines.get_children())
@@ -617,9 +1098,9 @@ class App:
         if not row:
             return
         line = self.line_data[int(row)]
-        query, place = self.query.get(), self.current
+        query, place, star = self.query.get(), self.current, self.level.get()
         self.set_mode("enemy")
-        self.show_back("← 回到關卡", lambda: self.back_to_stage(query, place))
+        self.show_back("← 回到關卡", lambda: self.back_to_stage(query, place, star))
         self.attack_percent = (line["enemy"], line["hp"], line["attack"])
         self.level.set(str(line["hp"]))
         self.choose(line["enemy"])
@@ -744,10 +1225,7 @@ class App:
             self.level.set("100")
             self.choose(*place)
         else:
-            self.set_mode("cat")
-            self.level.set(self.rank_level.get())
-            self.query.set(self.cat_db.cats[place[0]]["forms"][place[1]]["name"])
-            self.choose(self.results.index(place))
+            self.open_cat(place, self.rank_level.get())
         self.show_back("← 回到排行榜", lambda: self.back_to_rank(row))
 
     def back_to_rank(self, row):
@@ -756,8 +1234,9 @@ class App:
         self.ranks.focus(row)
         self.ranks.see(row)
 
-    def back_to_stage(self, query, place):
+    def back_to_stage(self, query, place, star):
         self.set_mode("stage")
+        self.level.set(star)
         self.query.set(query)
         self.choose(self.results.index(place))
 
@@ -835,6 +1314,12 @@ class App:
                     self.picture.config(image=self.blank, text="沒有圖片\n請檢查網路")
         if self.mode == "stage":
             self.fill_thumbs()
+            self.fill_advice_images()
+        if self.mode == "mine":
+            self.fill_mine_images(False)
+            cat_id = self.cell_id()
+            if cat_id is not None:
+                self.cell_picture.config(image=self.get_photo(self.mine_path(cat_id)) or self.blank)
         if self.downloading:
             self.root.after(100, self.check_downloads)
 
@@ -871,6 +1356,7 @@ class App:
         if self.mode == "cat":
             lines += ["能力：" + ability for ability in stats["abilities"] or ["沒有"]]
             side = self.talent_texts(stats["talents"])
+            side += (self.bullets(self.gacha.lines(self.current[0])),)
         else:
             side = (self.bullets(stats["abilities"]) or "沒有特殊能力", stats["desc"] or "沒有介紹")
         self.detail.config(text=self.bullets(lines))

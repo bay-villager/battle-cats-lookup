@@ -136,7 +136,7 @@ class StageDatabase:
             "continue": "不可以" if stage["flags"] & NO_CONTINUE else "可以",
             "lines": lines,
             "rewards": self.rewards(stage),
-            "limits": self.limits(stage, area, star),
+            "limits": self.limits(stage, star),
             "notes": self.notes(stage, area, group, any(line["base"] for line in lines)),
         }
 
@@ -249,11 +249,14 @@ class StageDatabase:
             result.append(text + "）")
         return result
 
-    def limits(self, stage, area, star):
-        limit = merge_limits(
-            limit for limit in area["limit"]
+    def limit_of(self, stage, star):
+        return merge_limits(
+            limit for limit in self.map_of(stage)["limit"]
             if limit[0] in (-1, star - 1) and limit[1] in (-1, stage["id"] % 1000)
         )
+
+    def limits(self, stage, star):
+        limit = self.limit_of(stage, star)
         result = []
         if limit["rare"]:
             result.append("只能用" + "、".join(pick_names(limit["rare"], self.data["rarities"])))
@@ -274,7 +277,7 @@ class StageDatabase:
     def notes(stage, area, group, enemy_castle):
         result = []
         if enemy_castle:
-            result.append("敵城本身就是敵人，體力要看右邊寫「敵城」的那一個")
+            result.append("敵城本身就是敵人，體力要看「出場敵人」裡寫「敵城」的那一個")
         if stage["flags"] & CASTLE_SHIELD:
             result.append("不能速攻（敵城有護盾）")
         if group in NO_SWEEP or area["flags"] & MAP_NO_SWEEP:

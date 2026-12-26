@@ -10,6 +10,7 @@ BASE_URL = "https://raw.githubusercontent.com/battlecatsinfo/battlecatsinfo.gith
 OUTPUT = Path(__file__).with_name("cats.json")
 ENEMY_OUTPUT = Path(__file__).with_name("enemies.json")
 STAGE_OUTPUT = Path(__file__).with_name("stages.json")
+GACHA_OUTPUT = Path(__file__).with_name("gacha.json")
 
 GROUP_ORDER = [3, 0, 9, 16]
 
@@ -189,6 +190,32 @@ def convert_limit_groups(groups, cats):
     return {key: [kind, [name_of(n) for n in numbers]] for key, (kind, numbers) in groups.items()}
 
 
+def convert_gacha(pools, cat_rows):
+    names, chances = [], {}
+    for pool in pools:
+        rates = pool.get("group_rates")
+        if pool["type"] == "category" or not rates:
+            continue
+        if pool["type"] != "rare":
+            rates = rates[::2]
+        found = {}
+        for group, rate in zip(pool["group_items"], rates):
+            for kind, number in group:
+                if kind == "unit" and rate:
+                    found[number] = found.get(number, 0) + rate / 100 / len(group)
+        for number, percent in found.items():
+            chances.setdefault(number, []).append([len(names), round(percent, 6)])
+        if found:
+            names.append(pool["tw_name"])
+    for places in chances.values():
+        places.sort(key=lambda place: (-place[1], place[0]))
+    return {
+        "pools": names,
+        "chances": {str(number): chances[number] for number in sorted(chances)},
+        "obtain": {str(i): row["obtain"] for i, row in enumerate(cat_rows) if row["obtain"]},
+    }
+
+
 def stage_order(stage):
     group = stage["id"] // 1000000
     order = GROUP_ORDER.index(group) if group in GROUP_ORDER else len(GROUP_ORDER)
@@ -209,6 +236,7 @@ def main():
     reward_rows = read_tsv("reward.tsv")
     scheme = json.loads(download("units_scheme.json"))
     stage_scheme = json.loads(download("stage_scheme.json"))
+    pools = json.loads(download("pools.json"))
     version = json.loads(download("config.json"))
 
     cats = []
@@ -253,6 +281,7 @@ def main():
     save(OUTPUT, data)
     save(ENEMY_OUTPUT, enemy_data)
     save(STAGE_OUTPUT, stage_data)
+    save(GACHA_OUTPUT, convert_gacha(pools, cat_rows))
     print(f"完成！共 {len(cats)} 隻貓、{len(form_rows)} 個型態、{len(enemy_rows)} 個敵人、{len(stage_rows)} 個關卡，台版 {version['taiwan']}")
 
 

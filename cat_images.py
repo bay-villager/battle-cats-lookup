@@ -9,7 +9,7 @@ from PIL import Image
 from cat_data import CatDatabase
 from enemy_data import EnemyDatabase
 
-BASE_URL = "https://raw.githubusercontent.com/battlecatsinfo/img/master/"
+BASE_URL = "https://battlecatsinfo.github.io/img/"
 
 FOLDER = Path(__file__).with_name("images")
 
